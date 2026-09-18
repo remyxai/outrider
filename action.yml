@@ -268,6 +268,21 @@ inputs:
       backends; lower to cap cost.
     required: false
     default: '1500'
+  job-timeout-minutes:
+    description: |
+      The GitHub job's own `timeout-minutes`, passed in so the action can
+      preflight the coupling between it and `agent-timeout`/`claude-timeout`.
+
+      GitHub does not expose a job's `timeout-minutes` to the steps that run
+      inside it, so the action cannot read it on its own. When you set this to
+      match the job's `timeout-minutes`, the action fails fast at startup — before
+      spending anything — if a single agent phase plus push overhead cannot fit
+      under the job wall (otherwise the job is cancelled mid-run and the drafted
+      branch is never pushed — a wasted run that looks like a manual cancel).
+      Leave empty to skip the hard check; the action still logs the recommended
+      `timeout-minutes` floor for your `agent-timeout`.
+    required: false
+    default: ''
   lead-content:
     description: |
       Optional scoped implementation spec (verbatim LEAD content from a
@@ -766,6 +781,9 @@ runs:
         INPUT_CLAUDE_TIMEOUT: ${{ inputs.claude-timeout }}
         # Generalized alias; run.py prefers this when both are set.
         INPUT_AGENT_TIMEOUT: ${{ inputs.agent-timeout }}
+        # The job's own timeout-minutes, so run.py can preflight the coupling
+        # (GitHub does not expose it to the step natively).
+        INPUT_JOB_TIMEOUT_MINUTES: ${{ inputs.job-timeout-minutes }}
         INPUT_PIN_ARXIV: ${{ inputs.pin-arxiv }}
         INPUT_SEARCH_METHOD: ${{ inputs.search-method }}
         INPUT_PUBLISH: ${{ inputs.publish }}

@@ -92,7 +92,7 @@ def test_no_input_became_required():
 
 def test_the_port_only_added_inputs():
     added = sorted(set(ACTION["inputs"]) - set(BASELINE["inputs"]))
-    assert added == ["agent", "agent-timeout"], (
+    assert added == ["agent", "agent-timeout", "job-timeout-minutes"], (
         f"unexpected input changes: {added}"
     )
 

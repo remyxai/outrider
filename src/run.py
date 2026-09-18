@@ -13244,6 +13244,62 @@ def _optional_env(name: str, default: str) -> str:
     return (os.environ.get(name) or "").strip() or default
 
 
+# Wall-clock budget (seconds) the job needs on top of a single agent phase:
+# checkout + bot-token mint + clone + the final branch push. Empirically ~5-8
+# min on a warm runner; 600s leaves margin so a job sized right at the floor
+# still lands its push.
+_JOB_OVERHEAD_S = 600
+
+
+def _check_timeout_headroom(claude_timeout_s: int) -> None:
+    """Preflight the agent-timeout vs. the job's own ``timeout-minutes``.
+
+    GitHub does not expose a job's ``timeout-minutes`` to the steps inside it,
+    so the action cannot read it directly. When the workflow passes it via
+    ``job-timeout-minutes`` (``INPUT_JOB_TIMEOUT_MINUTES``), fail fast — before
+    spending anything — if a single agent phase plus push overhead cannot fit
+    under the job wall. That is the silent-cancel footgun: the agent runs to its
+    ceiling, GitHub cancels the job at ``timeout-minutes``, and the drafted
+    branch is never pushed (it surfaces as ``cancelled``, not a timeout).
+
+    Always log the recommended ``timeout-minutes`` floor so the coupling is
+    visible at run start rather than after a wasted hour.
+    """
+    floor_min = (claude_timeout_s + _JOB_OVERHEAD_S + 59) // 60  # ceil to minutes
+    raw = _optional_env("INPUT_JOB_TIMEOUT_MINUTES", "")
+    if not raw:
+        log.info(
+            "  agent-timeout=%ds — set the job's timeout-minutes to >= %d "
+            "(agent phase + push overhead), with headroom for multi-phase "
+            "recommend runs.",
+            claude_timeout_s, floor_min,
+        )
+        return
+    try:
+        job_min = int(raw)
+    except ValueError:
+        log.warning(
+            "  INPUT_JOB_TIMEOUT_MINUTES=%r is not an integer; skipping the "
+            "timeout-coupling check.", raw,
+        )
+        return
+    if job_min * 60 <= claude_timeout_s + _JOB_OVERHEAD_S:
+        log.error(
+            "  agent-timeout=%ds needs a job timeout-minutes of >= %d, but the "
+            "job is set to %d. A single agent phase plus push overhead cannot "
+            "fit, so GitHub would cancel the job before the branch is pushed. "
+            "Raise the job's timeout-minutes (and job-timeout-minutes) to >= %d, "
+            "or lower agent-timeout.",
+            claude_timeout_s, floor_min, job_min, floor_min,
+        )
+        sys.exit(2)
+    log.info(
+        "  timeout coupling ok: agent-timeout=%ds fits under job "
+        "timeout-minutes=%d (floor %d).",
+        claude_timeout_s, job_min, floor_min,
+    )
+
+
 def build_target_from_env() -> Target:
     """Read the action inputs from env vars and build a single Target.
 
@@ -13333,6 +13389,8 @@ def build_target_from_env() -> Target:
     except ValueError:
         log.error(f"INPUT_CLAUDE_TIMEOUT={timeout_raw!r} is not an integer.")
         sys.exit(2)
+
+    _check_timeout_headroom(claude_timeout_s)
 
     # Inline refinement chain toggle. Default on; any of the usual falsey
     # spellings disables it so cost-sensitive customers can opt out via

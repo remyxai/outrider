@@ -42,10 +42,14 @@ The [`remyxai` CLI](https://github.com/remyxai/remyxai-cli) sets Outrider up in 
          claude-timeout:
            description: 'Wall-clock seconds for the Claude Code agent (preflight + implementation).'
            required: false
-           default: '900'
+           default: '1500'
    jobs:
      recommend:
        runs-on: ubuntu-latest
+       # Must exceed agent-timeout (default 1500s) + push overhead. Keep in
+       # sync with job-timeout-minutes below so the action fails fast rather
+       # than being cancelled mid-run before it pushes the branch.
+       timeout-minutes: 45
        permissions:
          contents: write
          pull-requests: write
@@ -61,6 +65,9 @@ The [`remyxai` CLI](https://github.com/remyxai/remyxai-cli) sets Outrider up in 
              search-method: ${{ inputs.search-method }}
              publish: ${{ inputs.publish }}
              claude-timeout: ${{ inputs.claude-timeout }}
+             # Mirror the job's timeout-minutes so the action fails fast if the
+             # agent timeout can't fit under the job wall (keep the two in sync).
+             job-timeout-minutes: 45
    ```
 
    For multi-provider routing (route this dispatch at z.ai's GLM endpoint vs Anthropic per run), see [`backends.md`](backends.md) — adds a `provider` input, a `ZAI_API_KEY` secret, and a `Configure provider auth` step. `outrider setup-local` (v0.4.3+) generates that shape by default; the workflow above is the Anthropic-only minimal path.
