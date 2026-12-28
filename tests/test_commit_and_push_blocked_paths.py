@@ -92,7 +92,8 @@ def test_modified_workflow_file_is_stripped(fork_workdir):
     )
     (workdir / "feature.py").write_text("print('impl')\n")
 
-    dropped = _run(workdir)
+    receipt = _run(workdir)
+    dropped = receipt["dropped_blocked"]
 
     assert ".github/workflows/ci.yml" in dropped
     assert "feature.py" in _pushed_tree(bare)
@@ -112,7 +113,8 @@ def test_new_workflow_file_is_removed(fork_workdir):
     )
     (workdir / "feature.py").write_text("print('impl')\n")
 
-    dropped = _run(workdir)
+    receipt = _run(workdir)
+    dropped = receipt["dropped_blocked"]
 
     assert ".github/workflows/claude_review.yml" in dropped
     tree = _pushed_tree(bare)
@@ -124,7 +126,8 @@ def test_clean_diff_returns_empty_and_pushes(fork_workdir):
     workdir, bare = fork_workdir
     (workdir / "feature.py").write_text("print('impl')\n")
 
-    dropped = _run(workdir)
+    receipt = _run(workdir)
+    dropped = receipt["dropped_blocked"]
 
     assert dropped == []
     assert "feature.py" in _pushed_tree(bare)

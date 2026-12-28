@@ -256,6 +256,7 @@ def test_run_brief_mode_composes_leaves(monkeypatch, tmp_path):
     def fake_commit_and_push(w, branch, title, repo, base_branch="main"):
         calls.append("commit_and_push")
         assert branch.startswith("remyx-recommendation/")
+        return {"dropped_blocked": [], "base_sha": "a" * 40, "head_sha": "b" * 40}
 
     def fake_open_pr(target, branch, title, body, draft, base="main"):
         calls.append("open_pr")

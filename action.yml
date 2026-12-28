@@ -329,6 +329,18 @@ inputs:
       want to review before committing to shipping.
     required: false
     default: 'pr'
+  client-ref:
+    description: |
+      Optional caller-supplied correlation ID, echoed verbatim to the
+      `client_ref` output, the run telemetry, and the execution receipt.
+      The workflow_dispatch API returns HTTP 204 — no run ID — so a
+      controller that dispatches and then polls `gh run list` can select
+      a STALE run on the same repo (observed three times in real dispatches;
+      campaign). Passing a unique ref and selecting the run whose outputs
+      carry it makes the request→run→branch binding explicit instead of
+      wall-clock-guessed. Empty (default) = the output echoes ''.
+    required: false
+    default: ''
   staged-synthesis:
     description: |
       Opt-in two-stage coding session: a bounded research invocation runs
@@ -571,6 +583,27 @@ outputs:
   output_tokens:
     description: 'Total output tokens across all Claude passes this run.'
     value: ${{ steps.recommend.outputs.output_tokens }}
+  client_ref:
+    description: 'Caller-supplied correlation ID echoed verbatim (empty when not passed).'
+    value: ${{ steps.recommend.outputs.client_ref }}
+  branch:
+    description: 'Pushed candidate branch name (set when a branch was pushed).'
+    value: ${{ steps.recommend.outputs.branch }}
+  base_sha:
+    description: 'Commit the candidate branch was cut from (immutable identity).'
+    value: ${{ steps.recommend.outputs.base_sha }}
+  head_sha:
+    description: 'Final head commit of the pushed branch (bot-re-authored when the API path succeeded).'
+    value: ${{ steps.recommend.outputs.head_sha }}
+  tests_executed:
+    description: 'Test-runner invocations observed in the agent transcripts. 0 = no in-session test evidence; NOT a verified outcome.'
+    value: ${{ steps.recommend.outputs.tests_executed }}
+  gate_denial_count:
+    description: 'Bash-gate denials recorded this run (structured receipts).'
+    value: ${{ steps.recommend.outputs.gate_denial_count }}
+  deleted_path_count:
+    description: 'Tracked files the diff DELETES — surfaced for review, never auto-blocked.'
+    value: ${{ steps.recommend.outputs.deleted_path_count }}
 
 runs:
   using: 'composite'
@@ -787,6 +820,12 @@ runs:
         INPUT_PIN_ARXIV: ${{ inputs.pin-arxiv }}
         INPUT_SEARCH_METHOD: ${{ inputs.search-method }}
         INPUT_PUBLISH: ${{ inputs.publish }}
+        INPUT_CLIENT_REF: ${{ inputs.client-ref }}
+        # Execution receipt + gate-denial log: run-scoped paths OUTSIDE the
+        # target-repo clone, so the gate's receipts survive bundle scrubbing
+        # and the receipt.json can be uploaded as a workflow artifact.
+        OUTRIDER_RECEIPT_PATH: ${{ runner.temp }}/outrider-receipt.json
+        OUTRIDER_GATE_LOG: ${{ runner.temp }}/outrider-gate-events.jsonl
         INPUT_LEAD_CONTENT: ${{ inputs.lead-content }}
         INPUT_START_FROM_REF: ${{ inputs.start-from-ref }}
         INPUT_LINEAR_API_KEY: ${{ inputs.linear-api-key }}

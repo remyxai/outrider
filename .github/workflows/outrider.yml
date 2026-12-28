@@ -48,6 +48,10 @@ on:
         options:
           - anthropic
           - zai
+      client-ref:
+        description: 'Optional caller correlation ID, echoed verbatim to the client_ref output for request→run binding (dispatch API returns no run ID).'
+        required: false
+        default: ''
       model:
         description: 'Model name (empty = provider default).'
         required: false
@@ -123,6 +127,7 @@ jobs:
           github-token: ${{ steps.remyx-bot.outputs.token }}
           pin-arxiv: ${{ inputs.pin-arxiv }}
           publish: ${{ inputs.publish }}
+          client-ref: ${{ inputs.client-ref }}
           # Forwarded so outrider-weekly-refine.yml can dispatch a refinement run.
           mode: ${{ inputs.mode }}
           start-from-ref: ${{ inputs.start-from-ref }}
@@ -132,3 +137,18 @@ jobs:
           # a self-hosted proxy). Every named provider's endpoint comes from
           # the action's own registry, so hardcoding one here would drift.
           model-base-url: ${{ inputs.base-url }}
+
+      - name: Upload execution receipt
+        # Durable execution evidence: the structured receipt (status, branch,
+        # base/head commits, client_ref, cost, tests_executed, gate denials,
+        # scope-review flags). Previously the run summary existed only as
+        # stdout, and gate-denial claims were unverifiable from run
+        # evidence. Always runs so failures carry their own receipts.
+        # Actions are available on this org repo; a fork without Actions
+        # safely no-ops the upload but keeps stdout outputs.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outrider-execution-receipt
+          path: ${{ runner.temp }}/outrider-receipt.json
+          if-no-files-found: ignore
