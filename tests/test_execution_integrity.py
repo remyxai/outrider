@@ -224,19 +224,22 @@ class TestGateScriptReceipts:
         assert len(lines) == 1
         assert lines[0]["type"] == "gate_denial"
         assert lines[0]["category"] == "package_install"
-        assert lines[0]["command"] == "pip install torch"
+        # Command text is deliberately NOT persisted (credentials can ride
+        # in commands; category counts are sufficient for the receipt).
+        assert "command" not in lines[0]
 
     def test_denied_network_receipts_category(self, monkeypatch, tmp_path):
         proc, lines = self._run_gate("curl http://example.com", monkeypatch, tmp_path)
         assert proc.returncode == 2
         assert lines[0]["category"] == "network"
 
-    def test_quotes_and_newlines_survive_receipt(self, monkeypatch, tmp_path):
+    def test_exotic_commands_still_produce_clean_receipts(self, monkeypatch, tmp_path):
         proc, lines = self._run_gate(
             'pip install "pkg>=1; python_version<"3\x0b"', monkeypatch, tmp_path,
         )
         assert proc.returncode == 2
         json.loads(json.dumps(lines))  # receipt is well-formed JSON
+        assert all("command" not in ln for ln in lines)
 
     def test_allowed_command_writes_nothing(self, monkeypatch, tmp_path):
         proc, lines = self._run_gate("pytest -q", monkeypatch, tmp_path)

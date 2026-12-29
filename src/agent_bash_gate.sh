@@ -27,20 +27,19 @@ cmd=$(echo "$input" | jq -r '.tool_input.command // empty' 2>/dev/null || echo "
 
 # Structured denial receipt: append one JSON line per denial to
 # $OUTRIDER_GATE_LOG (set by the orchestrator to a run-scoped path outside
-# the repo clone). Logging must NEVER break the denial or the session —
-# every append is guarded, and unset/undir-able log paths degrade to the
-# stderr-only behavior. Commands are excerpted (first 120 chars) to bound
-# the receipt; the orchestrator aggregates these into result["gate_denials"]
-# so "the gate blocked X" is verifiable from run evidence, not transcript
-# recollection. (observability gap hit by real dispatches).
+# the repo clone). CATEGORY ONLY — the command text is deliberately NOT
+# persisted anywhere: commands can embed credentials or private URLs, and
+# per-category counts are sufficient to answer "what did the gate block".
+# Logging must NEVER break the denial or the session — every append is
+# guarded, and unset/unwritable log paths degrade to the stderr-only
+# behavior. The orchestrator aggregates these counts into
+# result["gate_denials"] so "the gate blocked X" is verifiable from run
+# evidence, not transcript recollection.
 _gate_receipt() {
   local category="$1"
   [ -n "${OUTRIDER_GATE_LOG:-}" ] || return 0
-  local excerpt="${cmd:0:120}"
-  # jq (already this script's parser) owns the escaping — raw control
-  # characters in a pasted command would corrupt hand-rolled quoting.
-  jq -cn --arg category "$category" --arg cmd "$excerpt" \
-    '{"type":"gate_denial","category":$category,"command":$cmd}' \
+  jq -cn --arg category "$category" \
+    '{"type":"gate_denial","category":$category}' \
     >> "$OUTRIDER_GATE_LOG" 2>/dev/null || true
 }
 

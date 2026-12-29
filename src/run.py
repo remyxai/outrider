@@ -10457,12 +10457,12 @@ def read_gate_denials() -> list[dict]:
                     counts[cat] = counts.get(cat, 0) + 1
     except OSError as e:
         log.warning(f"  gate-denial receipt unreadable: {e}")
-    # Per-category COUNTS only. Truncation is not redaction: the raw JSONL
-    # quotes whatever the agent typed and can embed credentials or private
-    # URLs, so command text never enters the receipt. The JSONL itself stays
-    # in the run artifact for sanitized offline review — and because that
-    # log is writable by the very environment being monitored, the receipt
-    # treats it as attributable-to-actor, not independently attested.
+    # Per-category COUNTS only, matching what the gate persists: the gate
+    # writes category labels with no command text at all, so nothing
+    # sensitive can reach the receipt, the step summary, or the artifact.
+    # Attribution stays explicit: the log is written inside the agent's
+    # own environment, so these counts are attributable to the actor
+    # session, not independently attested.
     return [{"category": c, "count": n} for c, n in sorted(counts.items())]
 
 
@@ -12087,6 +12087,12 @@ def run_brief_mode(target: Target) -> dict:
                 result.get("scope_inspection_error", "unknown"),
             )
         _warn_scope_findings(result)
+        # The inspected head is the tree that was pushed; the API re-author
+        # re-wraps that same tree as head_sha, so the review covers the
+        # FINAL published candidate. Record the inspected range explicitly.
+        result["scope_reviewed_range"] = (
+            f"{push_receipt['base_sha'][:10]}..{push_receipt['head_sha'][:10]}"
+            " (tree identical to the inspected push)")
         dropped_blocked = push_receipt["dropped_blocked"]
         if dropped_blocked:
             # Un-pushable paths (e.g. .github/workflows/**) the agent touched
@@ -13375,6 +13381,9 @@ def process_target(target: Target) -> dict:
                 result.get("scope_inspection_error", "unknown"),
             )
         _warn_scope_findings(result)
+        result["scope_reviewed_range"] = (
+            f"{push_receipt['base_sha'][:10]}..{push_receipt['head_sha'][:10]}"
+            " (tree identical to the inspected push)")
         if push_receipt["dropped_blocked"]:
             result["dropped_blocked_paths"] = push_receipt["dropped_blocked"]
 
@@ -20134,7 +20143,7 @@ def main():
     result["gate_denials_attestation"] = (
         "per-category counts aggregated from a log writable by the agent "
         "environment; attributable to the actor's session, not "
-        "independently attested; raw JSONL retained in the run artifact")
+        "independently attested; no command text is persisted anywhere")
     if result["test_invocations_observed"] == 0:
         log.warning(
             "  ⚠ no test-runner command observed in any agent transcript "
