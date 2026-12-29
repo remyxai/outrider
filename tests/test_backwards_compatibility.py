@@ -78,25 +78,31 @@ def test_no_input_was_removed():
 def test_no_input_became_required():
     """An older workflow cannot supply an input it has never heard of.
 
-    `interest-id` was already required before this branch; the set must not
-    grow.
+    `interest-id` was the only required input at the baseline; the set must
+    not grow. It may shrink: `interest-id` became optional so `mode: brief`
+    can run without one, and an older workflow that still passes it is
+    unaffected.
     """
     required = sorted(
         name for name, spec in ACTION["inputs"].items()
         if spec.get("required") is True
     )
-    assert required == BASELINE["required"], (
-        f"required inputs changed from {BASELINE['required']} to {required}"
+    grew = sorted(set(required) - set(BASELINE["required"]))
+    assert not grew, (
+        f"inputs newly required (older workflows cannot supply them): {grew}"
     )
 
 
 def test_the_port_only_added_inputs():
     added = sorted(set(ACTION["inputs"]) - set(BASELINE["inputs"]))
+    # Additive only: each entry here was added with a default, so a
+    # workflow that never heard of it dispatches unchanged.
     # client-ref: optional caller correlation ID (execution-integrity work,
-    # stale-run class). Additive + empty-by-default, so older
-    # callers are unaffected.
+    # stale-run class). Additive + empty-by-default, so older callers are
+    # unaffected.
     assert added == [
         "agent", "agent-timeout", "client-ref", "job-timeout-minutes",
+        "python-version",
     ], (
         f"unexpected input changes: {added}"
     )
