@@ -665,15 +665,21 @@ outputs:
   head_sha:
     description: 'Final head commit of the pushed branch (bot-re-authored when the API path succeeded).'
     value: ${{ steps.recommend.outputs.head_sha }}
-  tests_executed:
-    description: 'Test-runner invocations observed in the agent transcripts. 0 = no in-session test evidence; NOT a verified outcome.'
-    value: ${{ steps.recommend.outputs.tests_executed }}
+  test_invocations_observed:
+    description: 'Test-runner commands observed in the agent transcripts (requested, not proof of execution or outcome). 0 = nothing even requested a test run; NOT a verified outcome either way.'
+    value: ${{ steps.recommend.outputs.test_invocations_observed }}
   gate_denial_count:
     description: 'Bash-gate denials recorded this run (structured receipts).'
     value: ${{ steps.recommend.outputs.gate_denial_count }}
   deleted_path_count:
     description: 'Tracked files the diff DELETES — surfaced for review, never auto-blocked.'
     value: ${{ steps.recommend.outputs.deleted_path_count }}
+  github_run_id:
+    description: 'The actual GitHub run id that executed this dispatch (receipt binding for correlation).'
+    value: ${{ steps.recommend.outputs.github_run_id }}
+  github_run_attempt:
+    description: 'The run attempt number (re-runs of the same run id get distinct attempts).'
+    value: ${{ steps.recommend.outputs.github_run_attempt }}
 
 runs:
   using: 'composite'

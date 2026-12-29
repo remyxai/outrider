@@ -7760,7 +7760,8 @@ _RUN_REFINE_QUERIES: list[str] = []
 
 # Normalized transcript events from EVERY agent invocation this run,
 # appended by _run_agent. Run-scoped like _RUN_COST. The execution-status
-# signals (tests_executed) and coverage metrics are derived from this —
+# signals (test_invocations_observed) and coverage metrics are derived
+# from this —
 # a run where the gate blocked every test invocation must be
 # distinguishable from one that ran them (observed in a real dispatch: the
 # dispatch executed zero tests and reported the same green status as a
@@ -7773,6 +7774,11 @@ _TRANSCRIPT_EVENTS: list = []
 #: "ran and failed" is executed, "never ran" is not.
 # (Python \s, not POSIX [:space:] — re treats the latter as a literal
 # nested set and silently fails to match.)
+#: Dispatch correlation refs are echoed into $GITHUB_OUTPUT, where an
+#: embedded newline would inject arbitrary output lines. Constrain to a
+#: conservative charset; anything else is rejected (and recorded) rather
+#: than sanitized silently.
+_CLIENT_REF_RE = re.compile(r"[A-Za-z0-9._:@-]{0,128}")
 _TEST_INVOCATION_RE = re.compile(
     r"(^|[|;&\s])(pytest|py\.test|tox|"
     r"python[0-9.]*\s+-m\s+(pytest|unittest))(\s|$)"
@@ -10076,9 +10082,9 @@ def changed_files_detailed(workdir: Path) -> list[tuple[str, str]]:
     can silently remove dataset fixtures the brief never authorized when
     consumers only look at paths.
 
-    Fail-soft: scope reporting is review evidence, not a gate — a
-    non-git or broken workdir yields no rows rather than raising (the
-    legacy path-based :func:`changed_files` keeps its raising contract).
+    Fail-soft: returns ``None`` when git status cannot run, so callers
+    can distinguish "inspected, nothing to report" from "could not
+    inspect" (:func:`changed_files` maps None to its empty-list contract).
     """
     try:
         result = subprocess.run(
@@ -10087,7 +10093,7 @@ def changed_files_detailed(workdir: Path) -> list[tuple[str, str]]:
         )
     except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
         log.debug(f"  scope scan for {workdir} unavailable: {e}")
-        return []
+        return None
     detailed: list[tuple[str, str]] = []
     for line in result.stdout.splitlines():
         if not line.strip():
@@ -10120,7 +10126,8 @@ def changed_files(workdir: Path) -> list[str]:
         ["git", "status", "--porcelain", "--untracked-files=all"],
         cwd=workdir, capture_output=True, text=True, check=True,
     )
-    return [p for _, p in changed_files_detailed(workdir)]
+    detailed = changed_files_detailed(workdir)
+    return [] if detailed is None else [p for _, p in detailed]
 
 
 def path_matches_glob(path: str, patterns: list[str]) -> bool:
@@ -10262,6 +10269,16 @@ def scope_review(workdir: Path) -> dict:
     against). Never blocks: callers surface these for human review.
     """
     detailed = changed_files_detailed(workdir)
+    if detailed is None:
+        # "Could not inspect" must be distinguishable from "inspected and
+        # clean" — the same failure class as a silently-empty measurement.
+        return {
+            "deleted_paths": [],
+            "unexpected_paths": [],
+            "scope_declared": bool(scope_declared(workdir)),
+            "inspection": "failed",
+            "inspection_error": "git status unavailable for this workdir",
+        }
     deleted = [p for flags, p in detailed if "D" in flags]
     globs = scope_declared(workdir)
     unexpected = []
@@ -10274,18 +10291,99 @@ def scope_review(workdir: Path) -> dict:
         "deleted_paths": deleted,
         "unexpected_paths": unexpected,
         "scope_declared": bool(globs),
+        "inspection": "ok",
     }
+
+
+def committed_diff_review(workdir: Path, base_sha: str) -> dict:
+    """Scope review over the COMPLETE candidate diff (base..HEAD).
+
+    Working-tree status alone misses changes the agent already COMMITTED
+    during the session. This walks ``git diff --name-status`` between the
+    pinned base and the branch head, so deletions and out-of-scope edits
+    are visible wherever they sit in the tree. Review-shaped, like
+    :func:`scope_review`: never blocks, reports inspection status.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--name-status", f"{base_sha}..HEAD"],
+            cwd=workdir, capture_output=True, text=True, check=True,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
+        return {"deleted": [], "unexpected": [], "inspection": "failed",
+                "inspection_error": f"git diff unavailable: {e}"}
+    deleted, changed = [], []
+    for line in (proc.stdout or "").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        status, path = parts[0], parts[-1]
+        changed.append(path)
+        if "D" in status:
+            deleted.append(path)
+    globs = scope_declared(workdir)
+    unexpected = []
+    if globs:
+        unexpected = [
+            p for p in changed
+            if p not in deleted and not path_matches_glob(p, globs)
+        ]
+    return {"deleted": deleted, "unexpected": unexpected,
+            "inspection": "ok"}
+
+
+def merge_scope_reviews(result: dict, *reviews: dict) -> None:
+    """Union working-tree and committed-diff scope findings into ``result``.
+
+    ``scope_inspection`` is ``failed`` when ANY component inspection could
+    not run — a partial inspection is never reported as a successful one.
+    """
+    deleted, unexpected = set(), set()
+    failed = False
+    for r in reviews:
+        if r.get("inspection") != "ok":
+            failed = True
+            if r.get("inspection_error"):
+                result["scope_inspection_error"] = r["inspection_error"]
+        deleted.update(r.get("deleted_paths", r.get("deleted")) or [])
+        unexpected.update(r.get("unexpected_paths", r.get("unexpected")) or [])
+    result["deleted_paths"] = sorted(deleted)
+    result["unexpected_paths"] = sorted(unexpected)
+    result["scope_inspection"] = "failed" if failed else "ok"
+
+
+def _warn_scope_findings(result: dict) -> None:
+    """Log the unioned scope findings (shared by both publish paths)."""
+    if result.get("deleted_paths"):
+        log.warning(
+            "  ⚠ diff DELETES %d tracked file(s) — flagged for human "
+            "review: %s",
+            len(result["deleted_paths"]),
+            ", ".join(result["deleted_paths"][:10]),
+        )
+    if result.get("unexpected_paths"):
+        log.warning(
+            "  ⚠ %d changed path(s) outside the declared scope — "
+            "flagged for human review: %s",
+            len(result["unexpected_paths"]),
+            ", ".join(result["unexpected_paths"][:10]),
+        )
 
 
 # ── Execution status (executed ≠ verified) ─────────────────────────────────
 
-def tests_executed_from_events(events: list) -> int:
-    """Count test-runner shell invocations in a normalized transcript.
+def test_invocations_from_events(events: list) -> int:
+    """Count OBSERVED test-runner command invocations in a transcript.
 
-    Counts INVOCATIONS, not passes — an in-session test run that fails,
-    or errors on import, still proves the suite executed; a run whose
-    gate blocked every install so the agent never got a green or red
-    word out must not render as verified (a real dispatch executed zero tests).
+    This is an observational signal, NOT proof of execution: it counts
+    requested commands that look like test runners. A denied command, a
+    failed import, or a command that never actually ran still contributes;
+    exit status is not on normalized events. It distinguishes "no
+    test-runner command was even requested" (strong evidence nothing ran)
+    from "commands were requested" — the latter needs downstream
+    confirmation before reading as execution.
     """
     count = 0
     for ev in events:
@@ -10310,7 +10408,7 @@ def read_gate_denials() -> list[dict]:
     path = os.environ.get("OUTRIDER_GATE_LOG")
     if not path or not os.path.exists(path):
         return []
-    denials: list[dict] = []
+    counts: dict = {}
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
@@ -10322,16 +10420,17 @@ def read_gate_denials() -> list[dict]:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(d, dict) and d.get("type") == "gate_denial":
-                    # Commands can embed anything the agent typed; keep the
-                    # category and a bounded excerpt for the receipt.
-                    cmd = str(d.get("command", ""))
-                    denials.append({
-                        "category": d.get("category", "unknown"),
-                        "command_excerpt": cmd[:120],
-                    })
+                    cat = str(d.get("category", "unknown"))
+                    counts[cat] = counts.get(cat, 0) + 1
     except OSError as e:
         log.warning(f"  gate-denial receipt unreadable: {e}")
-    return denials
+    # Per-category COUNTS only. Truncation is not redaction: the raw JSONL
+    # quotes whatever the agent typed and can embed credentials or private
+    # URLs, so command text never enters the receipt. The JSONL itself stays
+    # in the run artifact for sanitized offline review — and because that
+    # log is writable by the very environment being monitored, the receipt
+    # treats it as attributable-to-actor, not independently attested.
+    return [{"category": c, "count": n} for c, n in sorted(counts.items())]
 
 
 # ── Risky-surface signal (route-to-human, not block) ───────────────────────
@@ -11900,24 +11999,15 @@ def run_brief_mode(target: Target) -> dict:
         # publication (commit_and_push stages + scrubs), surfaced for review
         # in the result, the step summary, and the receipt. Review-shaped,
         # never blocking.
-        scope = scope_review(workdir)
-        result["deleted_paths"] = scope["deleted_paths"]
-        result["scope_declared"] = scope["scope_declared"]
-        result["unexpected_paths"] = scope["unexpected_paths"]
-        if scope["deleted_paths"]:
+        pre_push_scope = scope_review(workdir)
+        merge_scope_reviews(result, pre_push_scope)
+        if result.get("scope_inspection") == "failed":
             log.warning(
-                "  ⚠ diff DELETES %d tracked file(s) — flagged for human "
-                "review: %s",
-                len(scope["deleted_paths"]),
-                ", ".join(sorted(scope["deleted_paths"])[:10]),
+                "  ⚠ scope inspection could not run (%s) — findings below, "
+                "if any, are INCOMPLETE, not a clean bill",
+                result.get("scope_inspection_error", "unknown"),
             )
-        if scope["unexpected_paths"]:
-            log.warning(
-                "  ⚠ %d changed path(s) outside the declared scope — "
-                "flagged for human review: %s",
-                len(scope["unexpected_paths"]),
-                ", ".join(sorted(scope["unexpected_paths"])[:10]),
-            )
+        _warn_scope_findings(result)
 
         # Branch name: prefer the agent-written PR_TITLE.txt (already
         # handled by format_pr_title with a workdir arg), fall back to
@@ -11952,6 +12042,18 @@ def run_brief_mode(target: Target) -> dict:
         result["branch"] = branch
         result["base_sha"] = push_receipt["base_sha"]
         result["head_sha"] = push_receipt["head_sha"]
+        # Complete-candidate-diff review: the working-tree scan can miss
+        # changes the agent already committed; the pinned base..head diff
+        # sees the whole candidate.
+        committed_scope = committed_diff_review(
+            workdir, push_receipt["base_sha"])
+        merge_scope_reviews(result, pre_push_scope, committed_scope)
+        if result.get("scope_inspection") == "failed":
+            log.warning(
+                "  ⚠ committed-diff scope review could not run (%s)",
+                result.get("scope_inspection_error", "unknown"),
+            )
+        _warn_scope_findings(result)
         dropped_blocked = push_receipt["dropped_blocked"]
         if dropped_blocked:
             # Un-pushable paths (e.g. .github/workflows/**) the agent touched
@@ -13037,24 +13139,15 @@ def process_target(target: Target) -> dict:
             )
 
         # Scope integrity (same review-shaped detector as the brief path).
-        scope = scope_review(workdir)
-        result["deleted_paths"] = scope["deleted_paths"]
-        result["scope_declared"] = scope["scope_declared"]
-        result["unexpected_paths"] = scope["unexpected_paths"]
-        if scope["deleted_paths"]:
+        pre_push_scope = scope_review(workdir)
+        merge_scope_reviews(result, pre_push_scope)
+        if result.get("scope_inspection") == "failed":
             log.warning(
-                "  ⚠ diff DELETES %d tracked file(s) — flagged for human "
-                "review: %s",
-                len(scope["deleted_paths"]),
-                ", ".join(sorted(scope["deleted_paths"])[:10]),
+                "  ⚠ scope inspection could not run (%s) — findings below, "
+                "if any, are INCOMPLETE, not a clean bill",
+                result.get("scope_inspection_error", "unknown"),
             )
-        if scope["unexpected_paths"]:
-            log.warning(
-                "  ⚠ %d changed path(s) outside the declared scope — "
-                "flagged for human review: %s",
-                len(scope["unexpected_paths"]),
-                ", ".join(sorted(scope["unexpected_paths"])[:10]),
-            )
+        _warn_scope_findings(result)
 
         if risk.band == "high":
             log.warning(f"  ✗ diff risk {risk.score:.2f} ≥ "
@@ -13240,6 +13333,15 @@ def process_target(target: Target) -> dict:
         result["branch"] = branch
         result["base_sha"] = push_receipt["base_sha"]
         result["head_sha"] = push_receipt["head_sha"]
+        committed_scope = committed_diff_review(
+            workdir, push_receipt["base_sha"])
+        merge_scope_reviews(result, pre_push_scope, committed_scope)
+        if result.get("scope_inspection") == "failed":
+            log.warning(
+                "  ⚠ committed-diff scope review could not run (%s)",
+                result.get("scope_inspection_error", "unknown"),
+            )
+        _warn_scope_findings(result)
         if push_receipt["dropped_blocked"]:
             result["dropped_blocked_paths"] = push_receipt["dropped_blocked"]
 
@@ -19096,12 +19198,14 @@ def _write_step_summary(result: dict) -> None:
     # activity, and scope-review flags. Rendered even on failure paths when
     # the fields exist, so a controller can diagnose from the run page
     # without agent-recollection or log forensics.
-    tests_executed = result.get("tests_executed")
+    test_invocations = result.get("test_invocations_observed")
     gate_denials = result.get("gate_denials") or []
     deleted_paths = result.get("deleted_paths") or []
     unexpected_paths = result.get("unexpected_paths") or []
     base_sha = result.get("base_sha")
     head_sha = result.get("head_sha")
+    run_id = result.get("github_run_id")
+    run_attempt = result.get("github_run_attempt")
     integrity_items: list[str] = []
     if branch_url or result.get("branch"):
         integrity_items.append(
@@ -19111,24 +19215,43 @@ def _write_step_summary(result: dict) -> None:
         integrity_items.append(
             f"- **Commits**: base `{base_sha[:10]}` → head `{head_sha[:10]}`"
         )
-    if tests_executed is not None:
-        if tests_executed == 0:
+    if run_id:
+        attempt = f" (attempt {run_attempt})" if run_attempt else ""
+        integrity_items.append(
+            f"- **Run**: `{run_id}`{attempt}"
+        )
+    if test_invocations is not None:
+        if test_invocations == 0:
             integrity_items.append(
-                "- **⚠️ Tests executed in-session: 0** — no test-runner "
-                "invocation in any transcript. If gate denials show blocked "
-                "installs, the session could not have executed the suite. "
-                "This is NOT a verified outcome."
+                "- **⚠️ Test-runner commands observed: 0** — nothing in any "
+                "transcript even requested a test run. If gate denials show "
+                "blocked installs, the session could not have executed the "
+                "suite. This is NOT a verified outcome."
             )
         else:
+            # Observational: commands were REQUESTED; execution/outcome
+            # needs independent confirmation, so no stronger claim is made.
             integrity_items.append(
-                f"- **Tests executed in-session**: {tests_executed} "
-                f"invocation(s)"
+                f"- **Test-runner commands observed**: {test_invocations} "
+                f"(requested; not proof of execution or outcome)"
             )
     if gate_denials:
-        cats = sorted({d.get("category", "?") for d in gate_denials})
+        counts = ", ".join(
+            f"`{d['category']}`×{d['count']}" for d in gate_denials)
         integrity_items.append(
-            f"- **Gate denials**: {len(gate_denials)} "
-            f"({', '.join(f'`{c}`' for c in cats)})"
+            f"- **Gate denials**: {result.get('gate_denial_count', 0)} "
+            f"({counts}) — actor-session attribution, not independently "
+            f"attested"
+        )
+    if result.get("scope_inspection") == "failed":
+        integrity_items.append(
+            "- **⚠️ Scope inspection could not run** — any scope findings "
+            "are INCOMPLETE, not a clean bill"
+        )
+    if result.get("client_ref_rejected"):
+        integrity_items.append(
+            "- **⚠️ client_ref rejected** (invalid characters for "
+            "$GITHUB_OUTPUT); correlation binding not established"
         )
     if deleted_paths:
         items = ", ".join(f"`{p}`" for p in deleted_paths[:10])
@@ -19439,8 +19562,10 @@ def _post_run_telemetry(result: dict, target: "Target") -> None:
         "branch": result.get("branch"),
         "base_sha": result.get("base_sha"),
         "head_sha": result.get("head_sha"),
-        "tests_executed": result.get("tests_executed"),
+        "test_invocations_observed": result.get("test_invocations_observed"),
         "gate_denial_count": result.get("gate_denial_count"),
+        "github_run_id": result.get("github_run_id") or None,
+        "github_run_attempt": result.get("github_run_attempt") or None,
         # Agent-neutral alias, dual-written so the engine can migrate its
         # column without a flag day: the ingest reads named keys only, so
         # this is inert until the server adds it, and `claude_calls` stays
@@ -19694,8 +19819,17 @@ def _write_github_outputs(result: dict) -> None:
                 f.write(f"base_sha={result['base_sha']}\n")
             if "head_sha" in result:
                 f.write(f"head_sha={result['head_sha']}\n")
-            f.write(f"tests_executed={result.get('tests_executed', 0)}\n")
+            f.write(
+                f"test_invocations_observed="
+                f"{result.get('test_invocations_observed', 0)}\n"
+            )
             f.write(f"gate_denial_count={result.get('gate_denial_count', 0)}\n")
+            # Actual GitHub run identity, so a controller reconciles the
+            # ref-selected run with what GitHub executed (incl. re-runs).
+            f.write(f"github_run_id={result.get('github_run_id', '')}\n")
+            f.write(
+                f"github_run_attempt={result.get('github_run_attempt', '')}\n"
+            )
             f.write(
                 f"deleted_path_count="
                 f"{len(result.get('deleted_paths') or [])}\n"
@@ -19938,20 +20072,42 @@ def main():
     # Execution-integrity fields, captured on EVERY outcome path. The
     # correlation ref lets a controller bind its dispatch request to this
     # run without wall-clock grep heuristics (a past dispatch echoed a run ID
-    # was a stale November run on the same fork). tests_executed +
+    # was a stale November run on the same fork). The ref is validated
+    # before it reaches $GITHUB_OUTPUT: free-form text there could inject
+    # arbitrary output lines, so it is constrained to [A-Za-z0-9._:@-] and
+    # rejected (recorded) otherwise. test_invocations_observed +
     # gate_denials make "zero tests ran" visible instead of rendering as
     # an ordinary green status (observed: zero tests executed, status green).
-    result["client_ref"] = (os.environ.get("INPUT_CLIENT_REF") or "").strip()
-    result["tests_executed"] = tests_executed_from_events(_TRANSCRIPT_EVENTS)
+    client_ref = (os.environ.get("INPUT_CLIENT_REF") or "").strip()
+    if client_ref and not _CLIENT_REF_RE.fullmatch(client_ref):
+        log.warning(
+            "  client_ref %r rejected: must match [A-Za-z0-9._:@-]{0,128} "
+            "(it is echoed into $GITHUB_OUTPUT; free-form text could "
+            "inject output lines)", client_ref[:32],
+        )
+        result["client_ref_rejected"] = True
+        client_ref = ""
+    result["client_ref"] = client_ref
+    # Bind the receipt to the ACTUAL GitHub run/attempt identity, so a
+    # controller can reconcile "the run my ref selected" with what GitHub
+    # executed — echoing a correlation value alone is not a stale-run fix.
+    result["github_run_id"] = os.environ.get("GITHUB_RUN_ID", "")
+    result["github_run_attempt"] = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    result["test_invocations_observed"] = test_invocations_from_events(
+        _TRANSCRIPT_EVENTS)
     gate_denials = read_gate_denials()
     result["gate_denials"] = gate_denials
-    result["gate_denial_count"] = len(gate_denials)
-    if result["tests_executed"] == 0:
+    result["gate_denial_count"] = sum(d["count"] for d in gate_denials)
+    result["gate_denials_attestation"] = (
+        "per-category counts aggregated from a log writable by the agent "
+        "environment; attributable to the actor's session, not "
+        "independently attested; raw JSONL retained in the run artifact")
+    if result["test_invocations_observed"] == 0:
         log.warning(
-            "  ⚠ no test-runner invocation in any agent transcript this run "
-            "— tests_executed=0. If the gate blocked dependency installs, "
-            "the session could not have executed the suite; see "
-            "gate_denials. This is NOT a verified outcome."
+            "  ⚠ no test-runner command observed in any agent transcript "
+            "this run — test_invocations_observed=0. If the gate blocked "
+            "dependency installs, the session could not have executed the "
+            "suite; see gate_denials. This is NOT a verified outcome."
         )
     receipt_path = os.environ.get("OUTRIDER_RECEIPT_PATH")
     if receipt_path:

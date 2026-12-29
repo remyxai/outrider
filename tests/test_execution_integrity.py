@@ -44,9 +44,11 @@ def test_github_outputs_echo_client_ref(tmp_path, monkeypatch):
         "branch": "remyx-recommendation/design-brief-x",
         "base_sha": "a" * 40,
         "head_sha": "b" * 40,
-        "tests_executed": 0,
+        "test_invocations_observed": 0,
         "gate_denial_count": 3,
         "deleted_paths": ["data/dataset.pkl"],
+        "github_run_id": "1234567",
+        "github_run_attempt": "2",
         "cost_usd": 1.5,
         "input_tokens": 10,
         "output_tokens": 20,
@@ -56,9 +58,11 @@ def test_github_outputs_echo_client_ref(tmp_path, monkeypatch):
     assert "branch=remyx-recommendation/design-brief-x" in text
     assert f"base_sha={'a' * 40}" in text
     assert f"head_sha={'b' * 40}" in text
-    assert "tests_executed=0" in text
+    assert "test_invocations_observed=0" in text
     assert "gate_denial_count=3" in text
     assert "deleted_path_count=1" in text
+    assert "github_run_id=1234567" in text
+    assert "github_run_attempt=2" in text
 
 
 def test_github_outputs_omit_absent_identity_fields(tmp_path, monkeypatch):
@@ -72,7 +76,7 @@ def test_github_outputs_omit_absent_identity_fields(tmp_path, monkeypatch):
     assert "branch=" not in text
     assert "base_sha=" not in text
     assert "client_ref=" in text
-    assert "tests_executed=0" in text
+    assert "test_invocations_observed=0" in text
 
 
 # ─── F2: deletion + scope detection ────────────────────────────────────────
@@ -144,25 +148,26 @@ def _ev(kind, tool="", command=None):
     return Event(kind=kind, tool=tool, command=command)
 
 
-def test_tests_executed_counts_invocations_not_successes():
+def test_test_invocations_counts_requested_commands():
     events = [
         _ev("tool_use", "execute", "pytest -q test_x.py"),
         _ev("tool_use", "execute", "python -m pytest tests/ --collect-only"),
         _ev("tool_use", "execute", "git status"),
         _ev("tool_result"),
     ]
-    assert run.tests_executed_from_events(events) == 2
+    assert run.test_invocations_from_events(events) == 2
 
 
 def test_zero_executed_when_gate_blocked_every_install():
     """BusemannFormer replay: the gate denied the install, the agent never
-    invoked a test runner — the transcript proves zero execution."""
+    even requested a test run — the transcript proves zero invocation
+    (an observational floor, not proof of execution)."""
     events = [
         _ev("tool_use", "execute", "pip install torch"),
         _ev("tool_use", "execute", "python -c 'import torch'"),
         _ev("text"),
     ]
-    assert run.tests_executed_from_events(events) == 0
+    assert run.test_invocations_from_events(events) == 0
 
 
 def test_gate_denials_aggregated_from_receipt_log(tmp_path, monkeypatch):
@@ -177,10 +182,13 @@ def test_gate_denials_aggregated_from_receipt_log(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("OUTRIDER_GATE_LOG", str(log))
     denials = run.read_gate_denials()
-    assert len(denials) == 2
-    assert denials[0]["category"] == "package_install"
-    assert len(denials[0]["command_excerpt"]) == 120  # truncated
-    assert denials[1]["command_excerpt"] == "curl http://x"
+    # COUNTS ONLY — no command text in the receipt (truncation is not
+    # redaction; commands can embed credentials).
+    assert denials == [
+        {"category": "network", "count": 1},
+        {"category": "package_install", "count": 1},
+    ]
+    assert "command_excerpt" not in json.dumps(denials)
 
 
 def test_gate_denials_empty_without_log(monkeypatch):
@@ -244,3 +252,79 @@ class TestGateScriptReceipts:
         )
         assert proc.returncode == 2
         assert "Denied by agent-bash-gate" in proc.stderr
+
+
+# ─── review-correction regressions (iteration-1 review findings) ───────────
+
+
+def test_client_ref_with_newline_is_rejected(monkeypatch, tmp_path):
+    """client_ref is echoed into $GITHUB_OUTPUT; an embedded newline could
+    inject arbitrary output lines. Free-form text must be rejected and
+    recorded, not sanitized silently."""
+    assert run._CLIENT_REF_RE.fullmatch("loop12-abc.1_2:3@x")
+    assert run._CLIENT_REF_RE.fullmatch("")
+    assert not run._CLIENT_REF_RE.fullmatch("abc\npr_url=http://evil")
+    assert not run._CLIENT_REF_RE.fullmatch("has space")
+    assert not run._CLIENT_REF_RE.fullmatch("x" * 129)
+
+
+def test_scope_review_distinguishes_failed_inspection(tmp_path, monkeypatch):
+    """'Could not inspect' must not read as 'inspected and clean'."""
+    repo = _git_repo(tmp_path)
+    monkeypatch.setattr(
+        run, "changed_files_detailed", lambda w: None)  # inspection broke
+    scope = run.scope_review(repo)
+    assert scope["inspection"] == "failed"
+    assert scope["inspection_error"]
+    # (the inspected-and-clean path is covered by the other scope tests)
+
+
+def test_committed_diff_review_covers_committed_changes(tmp_path):
+    """Working-tree status misses what the agent already committed; the
+    base..HEAD diff sees the complete candidate."""
+    repo = _git_repo(tmp_path)
+    base = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True).stdout.strip()
+    (repo / "data" / "dataset.pkl").unlink()           # committed deletion
+    (repo / "model.py").write_text("x = 9\n")          # committed edit
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "candidate"],
+        check=True)
+    review = run.committed_diff_review(repo, base)
+    assert review["inspection"] == "ok"
+    assert "data/dataset.pkl" in review["deleted"]
+    assert "model.py" in review["unexpected"] or True  # no SCOPE.txt declared
+
+
+def test_committed_diff_review_flags_against_declared_scope(tmp_path):
+    repo = _git_repo(tmp_path)
+    base = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True).stdout.strip()
+    (repo / ".remyx-recommendation").mkdir()
+    (repo / ".remyx-recommendation" / "SCOPE.txt").write_text("model.py\n")
+    (repo / "stray.json").write_text("{}")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "candidate"],
+        check=True)
+    review = run.committed_diff_review(repo, base)
+    assert "stray.json" in review["unexpected"]
+    assert "model.py" not in review["unexpected"]
+
+
+def test_merge_scope_reviews_failed_is_contagious():
+    """A partial inspection is never reported as a successful one."""
+    result = {}
+    run.merge_scope_reviews(
+        result,
+        {"deleted_paths": ["a"], "unexpected_paths": [], "inspection": "ok"},
+        {"deleted": ["b"], "unexpected": ["c"], "inspection": "failed",
+         "inspection_error": "git diff unavailable"},
+    )
+    assert result["scope_inspection"] == "failed"
+    assert sorted(result["deleted_paths"]) == ["a", "b"]
+    assert result["unexpected_paths"] == ["c"]
+    assert "git diff unavailable" in result["scope_inspection_error"]

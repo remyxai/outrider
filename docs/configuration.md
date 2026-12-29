@@ -54,6 +54,12 @@ Inputs, outputs, and status codes for the Outrider action.
 | `issue_number` | `issue_opened*` | Number of the opened Issue (handed to the inline Issue-route pass) |
 | `chain_fidelity_status` / `chain_convention_status` / `chain_test_status` | chain ran (PR route) | Per-phase outcome of the inline refinement chain. Declared as action outputs, so a downstream step can gate on `steps.<id>.outputs.chain_test_status` |
 | `chain_draft_dropped` | chain ran | `true` when the test gate passed and moved the draft PR to ready-for-review; `false` when it stayed a draft |
+| `client_ref` | always | The caller's `client-ref` input echoed verbatim (`''` when unset or rejected). Bind your dispatch request to THIS run's outputs instead of polling `gh run list` |
+| `branch` / `base_sha` / `head_sha` | a branch was pushed | Immutable candidate identity: branch name, the commit it was cut from, and the final (bot-re-authored) head |
+| `test_invocations_observed` | always | Test-runner commands observed requested in the agent transcripts. 0 = nothing even requested a test run (e.g. the bash gate blocked dependency installs) — NOT a verified outcome. >0 means commands were requested, not that they executed |
+| `gate_denial_count` | always | Bash-gate denials this run, as per-category counts in the step summary. Actor-session attribution — not independently attested |
+| `deleted_path_count` | always | Tracked files the candidate diff DELETES (working tree + committed diff vs the pinned base) — surfaced for review, never auto-blocked |
+| `github_run_id` / `github_run_attempt` | always | The actual GitHub run id and attempt that executed this dispatch, for controller-side reconciliation |
 | `candidates_considered` / `selection_rejected` | recommend mode | How many candidates the selection pass weighed, and how many it rejected |
 | `arxiv` | when a paper was picked | arxiv_id |
 | `tier` | when a paper was picked | `high` / `moderate` / `low` / `noise` |

@@ -397,7 +397,8 @@ def test_run_brief_mode_fetches_interest_context_when_id_set(monkeypatch, tmp_pa
     monkeypatch.setattr(run, "validate_changes", lambda w, t, p: (True, []))
     monkeypatch.setattr(run, "format_pr_title",
                         lambda rec, workdir=None: f"{run.PR_TITLE_PREFIX} T")
-    monkeypatch.setattr(run, "commit_and_push", lambda *a, **kw: None)
+    monkeypatch.setattr(run, "commit_and_push",
+                        lambda *a, **kw: {"dropped_blocked": [], "base_sha": "a" * 40, "head_sha": "b" * 40})
     monkeypatch.setattr(run, "_check_canary_ack_file", lambda *a: True)
     monkeypatch.setattr(run, "open_pr",
                         lambda *a, **kw: ("https://x/pull/1", 1))
@@ -434,7 +435,8 @@ def test_run_brief_mode_skips_interest_fetch_when_no_id(monkeypatch, tmp_path):
     monkeypatch.setattr(run, "validate_changes", lambda w, t, p: (True, []))
     monkeypatch.setattr(run, "format_pr_title",
                         lambda rec, workdir=None: f"{run.PR_TITLE_PREFIX} T")
-    monkeypatch.setattr(run, "commit_and_push", lambda *a, **kw: None)
+    monkeypatch.setattr(run, "commit_and_push",
+                        lambda *a, **kw: {"dropped_blocked": [], "base_sha": "a" * 40, "head_sha": "b" * 40})
     monkeypatch.setattr(run, "_check_canary_ack_file", lambda *a: True)
     monkeypatch.setattr(run, "open_pr",
                         lambda *a, **kw: ("https://x/pull/1", 1))
@@ -467,7 +469,8 @@ def test_run_brief_mode_survives_interest_fetch_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(run, "validate_changes", lambda w, t, p: (True, []))
     monkeypatch.setattr(run, "format_pr_title",
                         lambda rec, workdir=None: f"{run.PR_TITLE_PREFIX} T")
-    monkeypatch.setattr(run, "commit_and_push", lambda *a, **kw: None)
+    monkeypatch.setattr(run, "commit_and_push",
+                        lambda *a, **kw: {"dropped_blocked": [], "base_sha": "a" * 40, "head_sha": "b" * 40})
     monkeypatch.setattr(run, "_check_canary_ack_file", lambda *a: True)
     monkeypatch.setattr(run, "open_pr",
                         lambda *a, **kw: ("https://x/pull/1", 1))
@@ -853,7 +856,8 @@ def test_run_brief_mode_honors_publish_branch(monkeypatch, tmp_path):
     monkeypatch.setattr(run, "validate_changes", lambda w, t, p: (True, []))
     monkeypatch.setattr(run, "format_pr_title",
                         lambda rec, workdir=None: f"{run.PR_TITLE_PREFIX} T")
-    monkeypatch.setattr(run, "commit_and_push", lambda *a, **kw: None)
+    monkeypatch.setattr(run, "commit_and_push",
+                        lambda *a, **kw: {"dropped_blocked": [], "base_sha": "a" * 40, "head_sha": "b" * 40})
     monkeypatch.setattr(run, "_check_canary_ack_file", lambda *a: True)
     def _open(*a, **kw): open_pr_ran["v"] = True; return ("", 0)
     monkeypatch.setattr(run, "open_pr", _open)
