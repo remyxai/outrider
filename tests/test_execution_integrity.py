@@ -328,3 +328,54 @@ def test_merge_scope_reviews_failed_is_contagious():
     assert sorted(result["deleted_paths"]) == ["a", "b"]
     assert result["unexpected_paths"] == ["c"]
     assert "git diff unavailable" in result["scope_inspection_error"]
+
+
+# ─── dispatch-side scope declaration ───────────────────────────────────────
+
+
+def test_scope_block_parsed_from_brief():
+    brief = (
+        "Add the thing.\n\n"
+        "## Scope boundaries\n\n"
+        "- ONE new model file + tests.\n\n"
+        "```scope\n"
+        "torch_geometric/nn/models/thing.py\n"
+        "test/nn/models/test_thing.py\n"
+        "# comments ignored\n"
+        "```\n"
+        "Free text after the block is prose, not scope.\n"
+    )
+    assert run.scope_globs_from_brief(brief) == [
+        "torch_geometric/nn/models/thing.py",
+        "test/nn/models/test_thing.py",
+    ]
+    assert run.scope_globs_from_brief("no block here") == []
+
+
+def test_write_spec_bundle_emits_scope_manifest(tmp_path):
+    """The declared scope lands in the bundle so scope_review's
+    unexpected-paths comparison runs against the dispatch's declaration."""
+    from types import SimpleNamespace
+
+    rec = SimpleNamespace(
+        arxiv_id="", suggested_experiment=(
+            "do it\n```scope\nmodel.py\n```\n"),
+        interest_context=None, paper_title="t",
+    )
+    target = SimpleNamespace()
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    (workdir / ".gitignore").write_text("")
+    # Minimal write path: only the scope manifest matters here; the full
+    # bundle templates need more of the repo context, so exercise the
+    # helper directly plus the parser contract.
+    bundle = workdir / run.BUNDLE_DIR_NAME
+    bundle.mkdir()
+    run._write_scope_manifest(bundle, rec)
+    manifest = (bundle / run.SCOPE_MANIFEST_NAME).read_text()
+    assert "model.py" in manifest
+    assert manifest.startswith("# declared scope")
+    # undeclared brief → no manifest file
+    rec2 = SimpleNamespace(suggested_experiment="no scope block")
+    run._write_scope_manifest(bundle, rec2)
+    assert manifest == (bundle / run.SCOPE_MANIFEST_NAME).read_text()

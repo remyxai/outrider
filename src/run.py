@@ -7484,6 +7484,19 @@ def _check_selection_paths(workdir: Path, reasoning: str) -> dict:
     )
 
 
+def _write_scope_manifest(bundle: Path, rec: Recommendation) -> None:
+    """Write SCOPE.txt from the brief's ```scope block, when declared.
+
+    No block = no declared scope; scope_review's deletion reporting still
+    runs, only the unexpected-paths comparison needs a declared scope.
+    """
+    scope_globs = scope_globs_from_brief(rec.suggested_experiment or "")
+    if scope_globs:
+        (bundle / SCOPE_MANIFEST_NAME).write_text(
+            "# declared scope (from the brief's ```scope block)\n"
+            + "\n".join(scope_globs) + "\n")
+
+
 def write_spec_bundle(
     workdir: Path, target: Target, rec: Recommendation, package: str,
     selection_note: str = "",
@@ -7504,6 +7517,7 @@ def write_spec_bundle(
     bundle = workdir / BUNDLE_DIR_NAME
     bundle.mkdir(exist_ok=True)
     _mark_bundle_gitignored(workdir)
+    _write_scope_manifest(bundle, rec)
 
     interest_block = (
         rec.interest_context
@@ -8442,6 +8456,7 @@ def write_research_invocation(
     bundle = workdir / BUNDLE_DIR_NAME
     bundle.mkdir(exist_ok=True)
     _mark_bundle_gitignored(workdir)
+    _write_scope_manifest(bundle, rec)
 
     # Prior-attempt hint: if start-from-ref names a preserved branch on the
     # target fork, surface it explicitly so the research phase probes it.
@@ -10246,6 +10261,24 @@ def _strip_blocked_paths(workdir: Path, blocklist: list[str]) -> list[str]:
 #: line, matched like the allowlist. Authored from the brief's scope section
 #: at dispatch time. Absent = no declared scope; only deletion reporting runs.
 SCOPE_MANIFEST_NAME = "SCOPE.txt"
+
+#: The dispatch-side scope convention: a fenced ```scope block in the
+#: brief/lead-content, one glob per line, is the DECLARED scope. Prose
+#: outside the block is never parsed as scope — free-text boundaries
+#: ("don't touch the tests") cannot be compared deterministically.
+_SCOPE_BLOCK_RE = re.compile(
+    r"```scope\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def scope_globs_from_brief(lead_content: str) -> list[str]:
+    """Declared-scope globs from the brief's ```scope fenced block."""
+    m = _SCOPE_BLOCK_RE.search(lead_content or "")
+    if not m:
+        return []
+    return [
+        ln.strip() for ln in m.group(1).splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
 
 
 def scope_declared(workdir: Path) -> list[str]:
