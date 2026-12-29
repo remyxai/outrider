@@ -97,7 +97,13 @@ def test_the_port_only_added_inputs():
     added = sorted(set(ACTION["inputs"]) - set(BASELINE["inputs"]))
     # Additive only: each entry here was added with a default, so a
     # workflow that never heard of it dispatches unchanged.
-    assert added == ["agent", "agent-timeout", "python-version"], (
+    # client-ref: optional caller correlation ID (execution-integrity work,
+    # stale-run class). Additive + empty-by-default, so older callers are
+    # unaffected.
+    assert added == [
+        "agent", "agent-timeout", "client-ref", "job-timeout-minutes",
+        "python-version",
+    ], (
         f"unexpected input changes: {added}"
     )
 

@@ -7484,6 +7484,19 @@ def _check_selection_paths(workdir: Path, reasoning: str) -> dict:
     )
 
 
+def _write_scope_manifest(bundle: Path, rec: Recommendation) -> None:
+    """Write SCOPE.txt from the brief's ```scope block, when declared.
+
+    No block = no declared scope; scope_review's deletion reporting still
+    runs, only the unexpected-paths comparison needs a declared scope.
+    """
+    scope_globs = scope_globs_from_brief(rec.suggested_experiment or "")
+    if scope_globs:
+        (bundle / SCOPE_MANIFEST_NAME).write_text(
+            "# declared scope (from the brief's ```scope block)\n"
+            + "\n".join(scope_globs) + "\n")
+
+
 def write_spec_bundle(
     workdir: Path, target: Target, rec: Recommendation, package: str,
     selection_note: str = "",
@@ -7504,6 +7517,7 @@ def write_spec_bundle(
     bundle = workdir / BUNDLE_DIR_NAME
     bundle.mkdir(exist_ok=True)
     _mark_bundle_gitignored(workdir)
+    _write_scope_manifest(bundle, rec)
 
     interest_block = (
         rec.interest_context
@@ -7757,6 +7771,32 @@ _RUN_COST = {
 # hits"). Run-scoped like _RUN_COST; surfaced on the result dict so the
 # weekly summary can aggregate themes across runs.
 _RUN_REFINE_QUERIES: list[str] = []
+
+# Normalized transcript events from EVERY agent invocation this run,
+# appended by _run_agent. Run-scoped like _RUN_COST. The execution-status
+# signals (test_invocations_observed) and coverage metrics are derived
+# from this —
+# a run where the gate blocked every test invocation must be
+# distinguishable from one that ran them (observed in a real dispatch: the
+# dispatch executed zero tests and reported the same green status as a
+# fully-verified one).
+_TRANSCRIPT_EVENTS: list = []
+
+#: Shell invocations that count as "tests were executed in-session".
+#: pytest/unittest/tox cover the observed zoo-test conventions; matched
+#: against the normalized `execute` events regardless of exit status —
+#: "ran and failed" is executed, "never ran" is not.
+# (Python \s, not POSIX [:space:] — re treats the latter as a literal
+# nested set and silently fails to match.)
+#: Dispatch correlation refs are echoed into $GITHUB_OUTPUT, where an
+#: embedded newline would inject arbitrary output lines. Constrain to a
+#: conservative charset; anything else is rejected (and recorded) rather
+#: than sanitized silently.
+_CLIENT_REF_RE = re.compile(r"[A-Za-z0-9._:@-]{0,128}")
+_TEST_INVOCATION_RE = re.compile(
+    r"(^|[|;&\s])(pytest|py\.test|tox|"
+    r"python[0-9.]*\s+-m\s+(pytest|unittest))(\s|$)"
+)
 
 
 def _reset_run_cost() -> None:
@@ -8177,8 +8217,17 @@ def _claude_subprocess_env() -> dict[str, str]:
     the active backend's whitelist. Defense in depth at the launch boundary —
     the v1.6.4 outbound-body scrubber catches secrets at egress; this stops
     them from entering the agent's context at all.
+
+    OUTRIDER_GATE_LOG is injected (not whitelisted): it points the bash
+    gate's deny() at the orchestrator's run-scoped receipt file, so gate
+    denials become structured evidence instead of stderr that dies with
+    the transcript.
     """
-    return _BACKEND.subprocess_env()
+    env = _BACKEND.subprocess_env()
+    gate_log = os.environ.get("OUTRIDER_GATE_LOG")
+    if gate_log:
+        env["OUTRIDER_GATE_LOG"] = gate_log
+    return env
 
 
 _GUARDRAIL_NOTE_LOGGED = False
@@ -8346,7 +8395,9 @@ def _run_agent(
         log.warning("  \u26a0 agent: %s", note)
     for envelope in result.usage_envelopes:
         _record_claude_usage(envelope)
-    return result.ok, result.text, _relativize_events(result.events, cwd)
+    events = _relativize_events(result.events, cwd)
+    _TRANSCRIPT_EVENTS.extend(events)
+    return result.ok, result.text, events
 
 
 def _run_claude_json(
@@ -8405,6 +8456,7 @@ def write_research_invocation(
     bundle = workdir / BUNDLE_DIR_NAME
     bundle.mkdir(exist_ok=True)
     _mark_bundle_gitignored(workdir)
+    _write_scope_manifest(bundle, rec)
 
     # Prior-attempt hint: if start-from-ref names a preserved branch on the
     # target fork, surface it explicitly so the research phase probes it.
@@ -10035,6 +10087,44 @@ _BUILD_ARTIFACT_SUBSTRINGS = (
 _BUILD_ARTIFACT_SUFFIXES = (".pyc", ".pyo")
 
 
+def changed_files_detailed(workdir: Path) -> list[tuple[str, str]]:
+    """(status_flags, path) for every non-artifact change vs HEAD.
+
+    Like :func:`changed_files`, but the git status flags are preserved
+    instead of discarded. The flags are load-bearing for scope integrity:
+    a ``D`` anywhere in the two-flag column means the agent DELETED a
+    tracked file, which a past dispatch showed
+    can silently remove dataset fixtures the brief never authorized when
+    consumers only look at paths.
+
+    Fail-soft: returns ``None`` when git status cannot run, so callers
+    can distinguish "inspected, nothing to report" from "could not
+    inspect" (:func:`changed_files` maps None to its empty-list contract).
+    """
+    try:
+        result = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=workdir, capture_output=True, text=True, check=True,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
+        log.debug(f"  scope scan for {workdir} unavailable: {e}")
+        return None
+    detailed: list[tuple[str, str]] = []
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        flags, p = line[:2], line[3:].strip()
+        # Status output can quote paths that contain spaces; strip the quotes.
+        if p.startswith('"') and p.endswith('"'):
+            p = p[1:-1]
+        if any(sub in p for sub in _BUILD_ARTIFACT_SUBSTRINGS):
+            continue
+        if any(p.endswith(suf) for suf in _BUILD_ARTIFACT_SUFFIXES):
+            continue
+        detailed.append((flags, p))
+    return detailed
+
+
 def changed_files(workdir: Path) -> list[str]:
     """Files Claude Code modified or created (vs HEAD), excluding build-
     artifact side-effects (__pycache__, .pytest_cache, *.pyc, etc.).
@@ -10051,21 +10141,8 @@ def changed_files(workdir: Path) -> list[str]:
         ["git", "status", "--porcelain", "--untracked-files=all"],
         cwd=workdir, capture_output=True, text=True, check=True,
     )
-    paths = []
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            continue
-        # Format: "XY path/to/file" — XY is status flags
-        p = line[3:].strip()
-        # Status output can quote paths that contain spaces; strip the quotes.
-        if p.startswith('"') and p.endswith('"'):
-            p = p[1:-1]
-        if any(sub in p for sub in _BUILD_ARTIFACT_SUBSTRINGS):
-            continue
-        if any(p.endswith(suf) for suf in _BUILD_ARTIFACT_SUFFIXES):
-            continue
-        paths.append(p)
-    return paths
+    detailed = changed_files_detailed(workdir)
+    return [] if detailed is None else [p for _, p in detailed]
 
 
 def path_matches_glob(path: str, patterns: list[str]) -> bool:
@@ -10167,6 +10244,226 @@ def _strip_blocked_paths(workdir: Path, blocklist: list[str]) -> list[str]:
             )
         dropped.append(p)
     return dropped
+
+
+# ── Scope integrity (route-to-review, not block) ───────────────────────────
+#
+# Past dispatches produced two classes of silent scope violation:
+# deleted files the brief never mentioned (RecBole dataset fixtures) and
+# committed generated artifacts (TimeMIL). Both were invisible to every
+# existing gate: changed_files() discarded the status flags, and the
+# allowlist was permissive by design (v1.7.24). The correction here is
+# deterministic and REVIEW-shaped per the product mandate — deletions and
+# out-of-scope paths are recorded and surfaced, never auto-blocked, because
+# some legitimate improvements do touch extra files.
+
+#: Optional bundle file carrying the dispatch's declared scope: one glob per
+#: line, matched like the allowlist. Authored from the brief's scope section
+#: at dispatch time. Absent = no declared scope; only deletion reporting runs.
+SCOPE_MANIFEST_NAME = "SCOPE.txt"
+
+#: The dispatch-side scope convention: a fenced ```scope block in the
+#: brief/lead-content, one glob per line, is the DECLARED scope. Prose
+#: outside the block is never parsed as scope — free-text boundaries
+#: ("don't touch the tests") cannot be compared deterministically.
+_SCOPE_BLOCK_RE = re.compile(
+    r"```scope\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def scope_globs_from_brief(lead_content: str) -> list[str]:
+    """Declared-scope globs from the brief's ```scope fenced block."""
+    m = _SCOPE_BLOCK_RE.search(lead_content or "")
+    if not m:
+        return []
+    return [
+        ln.strip() for ln in m.group(1).splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+
+
+def scope_declared(workdir: Path) -> list[str]:
+    """Globs from the bundle's SCOPE.txt, or [] when undeclared."""
+    f = workdir / BUNDLE_DIR_NAME / SCOPE_MANIFEST_NAME
+    if not f.exists():
+        return []
+    return [
+        ln.strip() for ln in f.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+
+
+def scope_review(workdir: Path) -> dict:
+    """Deterministic actual-vs-declared scope comparison.
+
+    Returns ``deleted_paths`` (agent deleted tracked files — reported
+    regardless of whether a scope was declared) and ``unexpected_paths``
+    (changed paths matching none of the declared scope globs; empty when
+    no scope was declared, since there is nothing to be unexpected
+    against). Never blocks: callers surface these for human review.
+    """
+    detailed = changed_files_detailed(workdir)
+    if detailed is None:
+        # "Could not inspect" must be distinguishable from "inspected and
+        # clean" — the same failure class as a silently-empty measurement.
+        return {
+            "deleted_paths": [],
+            "unexpected_paths": [],
+            "scope_declared": bool(scope_declared(workdir)),
+            "inspection": "failed",
+            "inspection_error": "git status unavailable for this workdir",
+        }
+    deleted = [p for flags, p in detailed if "D" in flags]
+    globs = scope_declared(workdir)
+    unexpected = []
+    if globs:
+        unexpected = [
+            p for _, p in detailed
+            if p not in deleted and not path_matches_glob(p, globs)
+        ]
+    return {
+        "deleted_paths": deleted,
+        "unexpected_paths": unexpected,
+        "scope_declared": bool(globs),
+        "inspection": "ok",
+    }
+
+
+def committed_diff_review(workdir: Path, base_sha: str) -> dict:
+    """Scope review over the COMPLETE candidate diff (base..HEAD).
+
+    Working-tree status alone misses changes the agent already COMMITTED
+    during the session. This walks ``git diff --name-status`` between the
+    pinned base and the branch head, so deletions and out-of-scope edits
+    are visible wherever they sit in the tree. Review-shaped, like
+    :func:`scope_review`: never blocks, reports inspection status.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--name-status", f"{base_sha}..HEAD"],
+            cwd=workdir, capture_output=True, text=True, check=True,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
+        return {"deleted": [], "unexpected": [], "inspection": "failed",
+                "inspection_error": f"git diff unavailable: {e}"}
+    deleted, changed = [], []
+    for line in (proc.stdout or "").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        status, path = parts[0], parts[-1]
+        changed.append(path)
+        if "D" in status:
+            deleted.append(path)
+    globs = scope_declared(workdir)
+    unexpected = []
+    if globs:
+        unexpected = [
+            p for p in changed
+            if p not in deleted and not path_matches_glob(p, globs)
+        ]
+    return {"deleted": deleted, "unexpected": unexpected,
+            "inspection": "ok"}
+
+
+def merge_scope_reviews(result: dict, *reviews: dict) -> None:
+    """Union working-tree and committed-diff scope findings into ``result``.
+
+    ``scope_inspection`` is ``failed`` when ANY component inspection could
+    not run — a partial inspection is never reported as a successful one.
+    """
+    deleted, unexpected = set(), set()
+    failed = False
+    for r in reviews:
+        if r.get("inspection") != "ok":
+            failed = True
+            if r.get("inspection_error"):
+                result["scope_inspection_error"] = r["inspection_error"]
+        deleted.update(r.get("deleted_paths", r.get("deleted")) or [])
+        unexpected.update(r.get("unexpected_paths", r.get("unexpected")) or [])
+    result["deleted_paths"] = sorted(deleted)
+    result["unexpected_paths"] = sorted(unexpected)
+    result["scope_inspection"] = "failed" if failed else "ok"
+
+
+def _warn_scope_findings(result: dict) -> None:
+    """Log the unioned scope findings (shared by both publish paths)."""
+    if result.get("deleted_paths"):
+        log.warning(
+            "  ⚠ diff DELETES %d tracked file(s) — flagged for human "
+            "review: %s",
+            len(result["deleted_paths"]),
+            ", ".join(result["deleted_paths"][:10]),
+        )
+    if result.get("unexpected_paths"):
+        log.warning(
+            "  ⚠ %d changed path(s) outside the declared scope — "
+            "flagged for human review: %s",
+            len(result["unexpected_paths"]),
+            ", ".join(result["unexpected_paths"][:10]),
+        )
+
+
+# ── Execution status (executed ≠ verified) ─────────────────────────────────
+
+def test_invocations_from_events(events: list) -> int:
+    """Count OBSERVED test-runner command invocations in a transcript.
+
+    This is an observational signal, NOT proof of execution: it counts
+    requested commands that look like test runners. A denied command, a
+    failed import, or a command that never actually ran still contributes;
+    exit status is not on normalized events. It distinguishes "no
+    test-runner command was even requested" (strong evidence nothing ran)
+    from "commands were requested" — the latter needs downstream
+    confirmation before reading as execution.
+    """
+    count = 0
+    for ev in events:
+        if getattr(ev, "kind", None) != "tool_use":
+            continue
+        if getattr(ev, "tool", None) != "execute":
+            continue
+        if _TEST_INVOCATION_RE.search(getattr(ev, "command", None) or ""):
+            count += 1
+    return count
+
+
+def read_gate_denials() -> list[dict]:
+    """Structured receipts from the agent bash gate.
+
+    The gate script appends one JSON line per denial to $OUTRIDER_GATE_LOG
+    (set by the action to a run-scoped path outside the repo clone). Reads
+    + returns them so the result dict carries what the gate actually did —
+    previously denials existed only on stderr inside the session transcript,
+    making "the gate blocked X" claims unverifiable from run evidence.
+    """
+    path = os.environ.get("OUTRIDER_GATE_LOG")
+    if not path or not os.path.exists(path):
+        return []
+    counts: dict = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(d, dict) and d.get("type") == "gate_denial":
+                    cat = str(d.get("category", "unknown"))
+                    counts[cat] = counts.get(cat, 0) + 1
+    except OSError as e:
+        log.warning(f"  gate-denial receipt unreadable: {e}")
+    # Per-category COUNTS only, matching what the gate persists: the gate
+    # writes category labels with no command text at all, so nothing
+    # sensitive can reach the receipt, the step summary, or the artifact.
+    # Attribution stays explicit: the log is written inside the agent's
+    # own environment, so these counts are attributable to the actor
+    # session, not independently attested.
+    return [{"category": c, "count": n} for c, n in sorted(counts.items())]
 
 
 # ── Risky-surface signal (route-to-human, not block) ───────────────────────
@@ -10848,11 +11145,12 @@ def _authenticated_remote(repo: str) -> str:
 
 def commit_and_push(
     workdir: Path, branch: str, title: str, repo: str, base_branch: str = "main",
-) -> list[str]:
+) -> dict:
     """Stage all changes, commit (if any), and push the branch to origin.
 
-    Returns the list of ALWAYS_BLOCKED paths (e.g. ``.github/workflows/**``)
-    that were dropped from the branch before staging — empty in the common
+    Returns ``{"dropped_blocked": [...], "base_sha": str, "head_sha": str}`` —
+    the ALWAYS_BLOCKED paths (e.g. ``.github/workflows/**``) that were dropped
+    from the branch before staging (empty in the common
     case. Callers surface these for human review; the token structurally
     cannot push them, so including them would fail the whole push.
 
@@ -11024,15 +11322,37 @@ def commit_and_push(
     # branch head IS `head_sha`, and wrapping it would only pin an empty
     # commit on top.
     if has_changes:
-        _recommit_via_api(workdir, repo, branch, title, parent_sha=head_sha)
+        reauthored_sha = _recommit_via_api(
+            workdir, repo, branch, title, parent_sha=head_sha,
+        )
+    else:
+        reauthored_sha = None
 
-    return dropped_blocked
+    # Record immutable branch identity for the receipt. The campaign
+    # repeatedly mis-selected branches because only the NAME was surfaced —
+    # never the base/head commits. base_sha is the commit we branched from
+    # (asserted == origin/<expected_ref> above); head_sha is what the remote
+    # ref points at now: the API-re-authored commit when that succeeded, the
+    # pushed local commit when it degraded, or the base itself when the
+    # session changed nothing.
+    final_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=workdir, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    return {
+        "dropped_blocked": dropped_blocked,
+        "base_sha": head_sha,
+        "head_sha": reauthored_sha or final_head,
+    }
 
 
 def _recommit_via_api(
     workdir: Path, repo: str, branch: str, title: str, parent_sha: str,
-) -> None:
+) -> "str | None":
     """Replace ``branch``'s head with a bot-authored, signed commit.
+
+    Returns the new commit SHA, or None when the API path degraded (the
+    caller then reports the pushed local commit as head_sha).
 
     Creates a commit via ``POST /repos/{repo}/git/commits`` with the App
     installation token (``gh_api`` already uses it) pointing at HEAD's
@@ -11069,11 +11389,13 @@ def _recommit_via_api(
         })
         log.info(f"  → re-authored {branch} head as remyx-ai[bot] "
                  f"(verified): {new_sha[:8]}")
+        return new_sha
     except Exception as e:  # noqa: BLE001 — degrade gracefully, never block the PR
         log.warning(
             f"  → could not re-author commit via API ({e}); keeping the "
             f"pushed commit. PR will open but the commit won't be Verified."
         )
+        return None
 
 
 # ─── Downgrade-to-Issue helper ─────────────────────────────────────────────
@@ -11273,12 +11595,16 @@ def _open_downgrade_issue(
     publish_mode = (os.environ.get("INPUT_PUBLISH") or "pr").strip().lower()
     if publish_mode == "branch" and workdir is not None and branch:
         try:
-            commit_and_push(
+            push_receipt = commit_and_push(
                 workdir, branch, format_pr_title(rec, workdir=workdir),
                 repo=target.repo, base_branch=base_branch,
             )
         except Exception as e:
+            push_receipt = None
             log.warning(f"  branch push failed under publish=branch: {e}")
+        if push_receipt:
+            result["base_sha"] = push_receipt["base_sha"]
+            result["head_sha"] = push_receipt["head_sha"]
         branch_url = f"https://github.com/{target.repo}/tree/{branch}"
         raise BranchPushedFromDowngrade(branch, branch_url, reason, detail)
 
@@ -11702,6 +12028,20 @@ def run_brief_mode(target: Target) -> dict:
                 len(risky_surface), ", ".join(sorted(risky_surface)),
             )
 
+        # Scope integrity: deletions and out-of-scope paths recorded BEFORE
+        # publication (commit_and_push stages + scrubs), surfaced for review
+        # in the result, the step summary, and the receipt. Review-shaped,
+        # never blocking.
+        pre_push_scope = scope_review(workdir)
+        merge_scope_reviews(result, pre_push_scope)
+        if result.get("scope_inspection") == "failed":
+            log.warning(
+                "  ⚠ scope inspection could not run (%s) — findings below, "
+                "if any, are INCOMPLETE, not a clean bill",
+                result.get("scope_inspection_error", "unknown"),
+            )
+        _warn_scope_findings(result)
+
         # Branch name: prefer the agent-written PR_TITLE.txt (already
         # handled by format_pr_title with a workdir arg), fall back to
         # a slug of the brief-derived title.
@@ -11728,11 +12068,32 @@ def run_brief_mode(target: Target) -> dict:
                 f"Routing downgraded (Issue instead of PR)."
             )
 
-        dropped_blocked = commit_and_push(
+        push_receipt = commit_and_push(
             workdir, branch, pr_title, target.repo,
             base_branch=default_branch,
         )
         result["branch"] = branch
+        result["base_sha"] = push_receipt["base_sha"]
+        result["head_sha"] = push_receipt["head_sha"]
+        # Complete-candidate-diff review: the working-tree scan can miss
+        # changes the agent already committed; the pinned base..head diff
+        # sees the whole candidate.
+        committed_scope = committed_diff_review(
+            workdir, push_receipt["base_sha"])
+        merge_scope_reviews(result, pre_push_scope, committed_scope)
+        if result.get("scope_inspection") == "failed":
+            log.warning(
+                "  ⚠ committed-diff scope review could not run (%s)",
+                result.get("scope_inspection_error", "unknown"),
+            )
+        _warn_scope_findings(result)
+        # The inspected head is the tree that was pushed; the API re-author
+        # re-wraps that same tree as head_sha, so the review covers the
+        # FINAL published candidate. Record the inspected range explicitly.
+        result["scope_reviewed_range"] = (
+            f"{push_receipt['base_sha'][:10]}..{push_receipt['head_sha'][:10]}"
+            " (tree identical to the inspected push)")
+        dropped_blocked = push_receipt["dropped_blocked"]
         if dropped_blocked:
             # Un-pushable paths (e.g. .github/workflows/**) the agent touched
             # and we stripped before pushing. Surface in the step summary so
@@ -12816,6 +13177,17 @@ def process_target(target: Target) -> dict:
                 len(risky_surface), ", ".join(sorted(risky_surface)),
             )
 
+        # Scope integrity (same review-shaped detector as the brief path).
+        pre_push_scope = scope_review(workdir)
+        merge_scope_reviews(result, pre_push_scope)
+        if result.get("scope_inspection") == "failed":
+            log.warning(
+                "  ⚠ scope inspection could not run (%s) — findings below, "
+                "if any, are INCOMPLETE, not a clean bill",
+                result.get("scope_inspection_error", "unknown"),
+            )
+        _warn_scope_findings(result)
+
         if risk.band == "high":
             log.warning(f"  ✗ diff risk {risk.score:.2f} ≥ "
                         f"{DIFF_RISK_ISSUE_THRESHOLD:.2f} (high); → Issue")
@@ -12994,9 +13366,26 @@ def process_target(target: Target) -> dict:
                 f"Routing will be downgraded."
             )
 
-        commit_and_push(
+        push_receipt = commit_and_push(
             workdir, branch, pr_title, repo=target.repo, base_branch=default_branch
         )
+        result["branch"] = branch
+        result["base_sha"] = push_receipt["base_sha"]
+        result["head_sha"] = push_receipt["head_sha"]
+        committed_scope = committed_diff_review(
+            workdir, push_receipt["base_sha"])
+        merge_scope_reviews(result, pre_push_scope, committed_scope)
+        if result.get("scope_inspection") == "failed":
+            log.warning(
+                "  ⚠ committed-diff scope review could not run (%s)",
+                result.get("scope_inspection_error", "unknown"),
+            )
+        _warn_scope_findings(result)
+        result["scope_reviewed_range"] = (
+            f"{push_receipt['base_sha'][:10]}..{push_receipt['head_sha'][:10]}"
+            " (tree identical to the inspected push)")
+        if push_receipt["dropped_blocked"]:
+            result["dropped_blocked_paths"] = push_receipt["dropped_blocked"]
 
         # Pre-PR fidelity gate.
         # Run fidelity on the local branch BEFORE opening the PR. If
@@ -13473,6 +13862,62 @@ def _optional_env(name: str, default: str) -> str:
     return (os.environ.get(name) or "").strip() or default
 
 
+# Wall-clock budget (seconds) the job needs on top of a single agent phase:
+# checkout + bot-token mint + clone + the final branch push. Empirically ~5-8
+# min on a warm runner; 600s leaves margin so a job sized right at the floor
+# still lands its push.
+_JOB_OVERHEAD_S = 600
+
+
+def _check_timeout_headroom(claude_timeout_s: int) -> None:
+    """Preflight the agent-timeout vs. the job's own ``timeout-minutes``.
+
+    GitHub does not expose a job's ``timeout-minutes`` to the steps inside it,
+    so the action cannot read it directly. When the workflow passes it via
+    ``job-timeout-minutes`` (``INPUT_JOB_TIMEOUT_MINUTES``), fail fast — before
+    spending anything — if a single agent phase plus push overhead cannot fit
+    under the job wall. That is the silent-cancel footgun: the agent runs to its
+    ceiling, GitHub cancels the job at ``timeout-minutes``, and the drafted
+    branch is never pushed (it surfaces as ``cancelled``, not a timeout).
+
+    Always log the recommended ``timeout-minutes`` floor so the coupling is
+    visible at run start rather than after a wasted hour.
+    """
+    floor_min = (claude_timeout_s + _JOB_OVERHEAD_S + 59) // 60  # ceil to minutes
+    raw = _optional_env("INPUT_JOB_TIMEOUT_MINUTES", "")
+    if not raw:
+        log.info(
+            "  agent-timeout=%ds — set the job's timeout-minutes to >= %d "
+            "(agent phase + push overhead), with headroom for multi-phase "
+            "recommend runs.",
+            claude_timeout_s, floor_min,
+        )
+        return
+    try:
+        job_min = int(raw)
+    except ValueError:
+        log.warning(
+            "  INPUT_JOB_TIMEOUT_MINUTES=%r is not an integer; skipping the "
+            "timeout-coupling check.", raw,
+        )
+        return
+    if job_min * 60 <= claude_timeout_s + _JOB_OVERHEAD_S:
+        log.error(
+            "  agent-timeout=%ds needs a job timeout-minutes of >= %d, but the "
+            "job is set to %d. A single agent phase plus push overhead cannot "
+            "fit, so GitHub would cancel the job before the branch is pushed. "
+            "Raise the job's timeout-minutes (and job-timeout-minutes) to >= %d, "
+            "or lower agent-timeout.",
+            claude_timeout_s, floor_min, job_min, floor_min,
+        )
+        sys.exit(2)
+    log.info(
+        "  timeout coupling ok: agent-timeout=%ds fits under job "
+        "timeout-minutes=%d (floor %d).",
+        claude_timeout_s, job_min, floor_min,
+    )
+
+
 def build_target_from_env() -> Target:
     """Read the action inputs from env vars and build a single Target.
 
@@ -13571,6 +14016,8 @@ def build_target_from_env() -> Target:
     except ValueError:
         log.error(f"INPUT_CLAUDE_TIMEOUT={timeout_raw!r} is not an integer.")
         sys.exit(2)
+
+    _check_timeout_headroom(claude_timeout_s)
 
     # Inline refinement chain toggle. Default on; any of the usual falsey
     # spellings disables it so cost-sensitive customers can opt out via
@@ -18789,6 +19236,80 @@ def _write_step_summary(result: dict) -> None:
             f"manually if so:\n\n{items}\n"
         )
 
+    # Execution-integrity panel: branch identity, executed-vs-verified, gate
+    # activity, and scope-review flags. Rendered even on failure paths when
+    # the fields exist, so a controller can diagnose from the run page
+    # without agent-recollection or log forensics.
+    test_invocations = result.get("test_invocations_observed")
+    gate_denials = result.get("gate_denials") or []
+    deleted_paths = result.get("deleted_paths") or []
+    unexpected_paths = result.get("unexpected_paths") or []
+    base_sha = result.get("base_sha")
+    head_sha = result.get("head_sha")
+    run_id = result.get("github_run_id")
+    run_attempt = result.get("github_run_attempt")
+    integrity_items: list[str] = []
+    if branch_url or result.get("branch"):
+        integrity_items.append(
+            f"- **Branch**: `{result.get('branch', '?')}`"
+        )
+    if base_sha and head_sha:
+        integrity_items.append(
+            f"- **Commits**: base `{base_sha[:10]}` → head `{head_sha[:10]}`"
+        )
+    if run_id:
+        attempt = f" (attempt {run_attempt})" if run_attempt else ""
+        integrity_items.append(
+            f"- **Run**: `{run_id}`{attempt}"
+        )
+    if test_invocations is not None:
+        if test_invocations == 0:
+            integrity_items.append(
+                "- **⚠️ Test-runner commands observed: 0** — nothing in any "
+                "transcript even requested a test run. If gate denials show "
+                "blocked installs, the session could not have executed the "
+                "suite. This is NOT a verified outcome."
+            )
+        else:
+            # Observational: commands were REQUESTED; execution/outcome
+            # needs independent confirmation, so no stronger claim is made.
+            integrity_items.append(
+                f"- **Test-runner commands observed**: {test_invocations} "
+                f"(requested; not proof of execution or outcome)"
+            )
+    if gate_denials:
+        counts = ", ".join(
+            f"`{d['category']}`×{d['count']}" for d in gate_denials)
+        integrity_items.append(
+            f"- **Gate denials**: {result.get('gate_denial_count', 0)} "
+            f"({counts}) — actor-session attribution, not independently "
+            f"attested"
+        )
+    if result.get("scope_inspection") == "failed":
+        integrity_items.append(
+            "- **⚠️ Scope inspection could not run** — any scope findings "
+            "are INCOMPLETE, not a clean bill"
+        )
+    if result.get("client_ref_rejected"):
+        integrity_items.append(
+            "- **⚠️ client_ref rejected** (invalid characters for "
+            "$GITHUB_OUTPUT); correlation binding not established"
+        )
+    if deleted_paths:
+        items = ", ".join(f"`{p}`" for p in deleted_paths[:10])
+        integrity_items.append(
+            f"- **⚠️ Deleted tracked files** (review): {items}"
+        )
+    if unexpected_paths:
+        items = ", ".join(f"`{p}`" for p in unexpected_paths[:10])
+        integrity_items.append(
+            f"- **⚠️ Paths outside declared scope** (review): {items}"
+        )
+    if integrity_items:
+        lines.append("\n### Execution integrity\n")
+        lines.extend(integrity_items)
+        lines.append("")
+
     # When the dedup gate fires (open OR closed prior Issue), surface
     # the existing-Issue context inline so the maintainer sees at a
     # glance which thread already covers this paper and whether it's
@@ -19075,6 +19596,18 @@ def _post_run_telemetry(result: dict, target: "Target") -> None:
         "output_tokens": result.get("output_tokens"),
         "cache_read_input_tokens": result.get("cache_read_input_tokens"),
         "claude_calls": result.get("claude_calls"),
+        # Execution-integrity fields: correlation ref, immutable branch
+        # identity, and the executed-vs-verified distinction. Server-side
+        # columns may not exist yet; named-key-only ingest keeps these inert
+        # until it adds them (same dual-write pattern as agent-neutral alias).
+        "client_ref": result.get("client_ref") or None,
+        "branch": result.get("branch"),
+        "base_sha": result.get("base_sha"),
+        "head_sha": result.get("head_sha"),
+        "test_invocations_observed": result.get("test_invocations_observed"),
+        "gate_denial_count": result.get("gate_denial_count"),
+        "github_run_id": result.get("github_run_id") or None,
+        "github_run_attempt": result.get("github_run_attempt") or None,
         # Agent-neutral alias, dual-written so the engine can migrate its
         # column without a flag day: the ingest reads named keys only, so
         # this is inert until the server adds it, and `claude_calls` stays
@@ -19264,6 +19797,89 @@ _MODES = (
     "recommend", "weekly-summary", "fidelity", "convention", "test",
     "issue-convention", "brief", "smoke",
 )
+
+
+def _write_github_outputs(result: dict) -> None:
+    """Append the run's outputs to $GITHUB_OUTPUT.
+
+    Extracted from main() so the output CONTRACT is unit-testable: a
+    controller binds its dispatch to this run via client_ref (not
+    wall-clock grep), and audits the candidate via branch/base_sha/
+    head_sha. Missing keys simply omit their line; the execution-integrity
+    scalars always render.
+    """
+    github_output = os.environ.get("GITHUB_OUTPUT")
+    if not github_output:
+        return
+    try:
+        with open(github_output, "a") as f:
+            f.write(f"status={result.get('status', 'unknown')}\n")
+            if "pr_url" in result:
+                f.write(f"pr_url={result['pr_url']}\n")
+            if "pr_number" in result:
+                f.write(f"pr_number={result['pr_number']}\n")
+            if "issue_number" in result:
+                f.write(f"issue_number={result['issue_number']}\n")
+            # Inline refinement-chain phase outcomes (recommend mode with
+            # chain enabled). Lets downstream steps branch on whether the
+            # draft was dropped to ready, etc.
+            chain = result.get("chain") or {}
+            if "fidelity_status" in chain:
+                f.write(f"chain_fidelity_status={chain['fidelity_status']}\n")
+            if "convention_status" in chain:
+                f.write(f"chain_convention_status={chain['convention_status']}\n")
+            if "test_status" in chain:
+                f.write(f"chain_test_status={chain['test_status']}\n")
+            if "draft_dropped" in chain:
+                f.write(f"chain_draft_dropped={str(chain['draft_dropped']).lower()}\n")
+            if "issue_url" in result:
+                f.write(f"issue_url={result['issue_url']}\n")
+            if "discussion_comment_url" in result:
+                f.write(
+                    f"discussion_comment_url="
+                    f"{result['discussion_comment_url']}\n"
+                )
+            if "arxiv" in result:
+                f.write(f"arxiv={result['arxiv']}\n")
+            if "tier" in result:
+                f.write(f"tier={result['tier']}\n")
+            if "candidates_considered" in result:
+                f.write(f"candidates_considered={result['candidates_considered']}\n")
+            if "selection_rejected" in result:
+                f.write(f"selection_rejected={len(result['selection_rejected'])}\n")
+            f.write(f"cost_usd={result.get('cost_usd', 0)}\n")
+            # Execution-integrity outputs: the correlation ref binds a
+            # controller's dispatch request to THIS run (the workflow
+            # dispatch API returns 204 — no run ID — so without it the
+            # caller polls `gh run list` and can select a stale run).
+            # branch/base_sha/head_sha let an auditor verify the exact
+            # candidate without trusting branch-name heuristics.
+            f.write(f"client_ref={result.get('client_ref', '')}\n")
+            if "branch" in result:
+                f.write(f"branch={result['branch']}\n")
+            if "base_sha" in result:
+                f.write(f"base_sha={result['base_sha']}\n")
+            if "head_sha" in result:
+                f.write(f"head_sha={result['head_sha']}\n")
+            f.write(
+                f"test_invocations_observed="
+                f"{result.get('test_invocations_observed', 0)}\n"
+            )
+            f.write(f"gate_denial_count={result.get('gate_denial_count', 0)}\n")
+            # Actual GitHub run identity, so a controller reconciles the
+            # ref-selected run with what GitHub executed (incl. re-runs).
+            f.write(f"github_run_id={result.get('github_run_id', '')}\n")
+            f.write(
+                f"github_run_attempt={result.get('github_run_attempt', '')}\n"
+            )
+            f.write(
+                f"deleted_path_count="
+                f"{len(result.get('deleted_paths') or [])}\n"
+            )
+            f.write(f"input_tokens={result.get('input_tokens', 0)}\n")
+            f.write(f"output_tokens={result.get('output_tokens', 0)}\n")
+    except OSError as e:
+        log.warning(f"Could not write to $GITHUB_OUTPUT: {e}")
 
 
 def _install_harness_signal_handler() -> bool:
@@ -19494,6 +20110,54 @@ def main():
     result["cache_read_input_tokens"] = _RUN_COST["cache_read_input_tokens"]
     result["claude_calls"] = _RUN_COST["claude_calls"]
     result["num_turns"] = _RUN_COST["num_turns"]
+
+    # Execution-integrity fields, captured on EVERY outcome path. The
+    # correlation ref lets a controller bind its dispatch request to this
+    # run without wall-clock grep heuristics (a past dispatch echoed a run ID
+    # was a stale November run on the same fork). The ref is validated
+    # before it reaches $GITHUB_OUTPUT: free-form text there could inject
+    # arbitrary output lines, so it is constrained to [A-Za-z0-9._:@-] and
+    # rejected (recorded) otherwise. test_invocations_observed +
+    # gate_denials make "zero tests ran" visible instead of rendering as
+    # an ordinary green status (observed: zero tests executed, status green).
+    client_ref = (os.environ.get("INPUT_CLIENT_REF") or "").strip()
+    if client_ref and not _CLIENT_REF_RE.fullmatch(client_ref):
+        log.warning(
+            "  client_ref %r rejected: must match [A-Za-z0-9._:@-]{0,128} "
+            "(it is echoed into $GITHUB_OUTPUT; free-form text could "
+            "inject output lines)", client_ref[:32],
+        )
+        result["client_ref_rejected"] = True
+        client_ref = ""
+    result["client_ref"] = client_ref
+    # Bind the receipt to the ACTUAL GitHub run/attempt identity, so a
+    # controller can reconcile "the run my ref selected" with what GitHub
+    # executed — echoing a correlation value alone is not a stale-run fix.
+    result["github_run_id"] = os.environ.get("GITHUB_RUN_ID", "")
+    result["github_run_attempt"] = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    result["test_invocations_observed"] = test_invocations_from_events(
+        _TRANSCRIPT_EVENTS)
+    gate_denials = read_gate_denials()
+    result["gate_denials"] = gate_denials
+    result["gate_denial_count"] = sum(d["count"] for d in gate_denials)
+    result["gate_denials_attestation"] = (
+        "per-category counts aggregated from a log writable by the agent "
+        "environment; attributable to the actor's session, not "
+        "independently attested; no command text is persisted anywhere")
+    if result["test_invocations_observed"] == 0:
+        log.warning(
+            "  ⚠ no test-runner command observed in any agent transcript "
+            "this run — test_invocations_observed=0. If the gate blocked "
+            "dependency installs, the session could not have executed the "
+            "suite; see gate_denials. This is NOT a verified outcome."
+        )
+    receipt_path = os.environ.get("OUTRIDER_RECEIPT_PATH")
+    if receipt_path:
+        try:
+            with open(receipt_path, "w", encoding="utf-8") as f:
+                json.dump(result, f, indent=2, default=str)
+        except OSError as e:
+            log.warning(f"  could not write execution receipt: {e}")
     # Coding-agent and model-backend identity. Fixed to Claude Code today;
     # the agent field is the seam for future per-CLI adapters
     # (Aider / Goose / Codex). model_backend tracks the API endpoint the
@@ -19515,52 +20179,8 @@ def main():
     print("\n=== RUN SUMMARY ===")
     print(json.dumps(result, indent=2))
 
-    # Surface key outputs to the GitHub Actions runner so consuming
-    # workflows can branch on the result (e.g., notify Slack on
-    # pr_opened, alert on rejected_path_violations).
-    github_output = os.environ.get("GITHUB_OUTPUT")
-    if github_output:
-        try:
-            with open(github_output, "a") as f:
-                f.write(f"status={result.get('status', 'unknown')}\n")
-                if "pr_url" in result:
-                    f.write(f"pr_url={result['pr_url']}\n")
-                if "pr_number" in result:
-                    f.write(f"pr_number={result['pr_number']}\n")
-                if "issue_number" in result:
-                    f.write(f"issue_number={result['issue_number']}\n")
-                # Inline refinement-chain phase outcomes (recommend mode with
-                # chain enabled). Lets downstream steps branch on whether the
-                # draft was dropped to ready, etc.
-                chain = result.get("chain") or {}
-                if "fidelity_status" in chain:
-                    f.write(f"chain_fidelity_status={chain['fidelity_status']}\n")
-                if "convention_status" in chain:
-                    f.write(f"chain_convention_status={chain['convention_status']}\n")
-                if "test_status" in chain:
-                    f.write(f"chain_test_status={chain['test_status']}\n")
-                if "draft_dropped" in chain:
-                    f.write(f"chain_draft_dropped={str(chain['draft_dropped']).lower()}\n")
-                if "issue_url" in result:
-                    f.write(f"issue_url={result['issue_url']}\n")
-                if "discussion_comment_url" in result:
-                    f.write(
-                        f"discussion_comment_url="
-                        f"{result['discussion_comment_url']}\n"
-                    )
-                if "arxiv" in result:
-                    f.write(f"arxiv={result['arxiv']}\n")
-                if "tier" in result:
-                    f.write(f"tier={result['tier']}\n")
-                if "candidates_considered" in result:
-                    f.write(f"candidates_considered={result['candidates_considered']}\n")
-                if "selection_rejected" in result:
-                    f.write(f"selection_rejected={len(result['selection_rejected'])}\n")
-                f.write(f"cost_usd={result.get('cost_usd', 0)}\n")
-                f.write(f"input_tokens={result.get('input_tokens', 0)}\n")
-                f.write(f"output_tokens={result.get('output_tokens', 0)}\n")
-        except OSError as e:
-            log.warning(f"Could not write to $GITHUB_OUTPUT: {e}")
+    _write_github_outputs(result)
+
 
     # Render a human-readable summary into $GITHUB_STEP_SUMMARY. This is
     # the markdown panel GitHub pins at the top of every workflow run

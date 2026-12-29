@@ -23,6 +23,10 @@ on:
 jobs:
   recommend:
     runs-on: ubuntu-latest
+    # Must exceed agent-timeout (default 1500s) + push overhead. Keep this in
+    # sync with job-timeout-minutes below so the action can preflight the
+    # coupling and fail fast instead of being cancelled mid-run before it pushes.
+    timeout-minutes: 45
     permissions:
       contents: write
       pull-requests: write
@@ -73,3 +77,6 @@ jobs:
           interest-id: 'YOUR-INTEREST-UUID-HERE'
           pin-method: ${{ inputs.pin-method }}
           claude-timeout: ${{ inputs.claude-timeout }}
+          # Mirror the job's timeout-minutes so the action fails fast if the
+          # agent timeout can't fit under the job wall (keep the two in sync).
+          job-timeout-minutes: 45

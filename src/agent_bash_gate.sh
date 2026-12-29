@@ -25,39 +25,60 @@ cmd=$(echo "$input" | jq -r '.tool_input.command // empty' 2>/dev/null || echo "
 # No command payload (non-Bash tool or malformed input): allow.
 [ -z "$cmd" ] && exit 0
 
+# Structured denial receipt: append one JSON line per denial to
+# $OUTRIDER_GATE_LOG (set by the orchestrator to a run-scoped path outside
+# the repo clone). CATEGORY ONLY — the command text is deliberately NOT
+# persisted anywhere: commands can embed credentials or private URLs, and
+# per-category counts are sufficient to answer "what did the gate block".
+# Logging must NEVER break the denial or the session — every append is
+# guarded, and unset/unwritable log paths degrade to the stderr-only
+# behavior. The orchestrator aggregates these counts into
+# result["gate_denials"] so "the gate blocked X" is verifiable from run
+# evidence, not transcript recollection.
+_gate_receipt() {
+  local category="$1"
+  [ -n "${OUTRIDER_GATE_LOG:-}" ] || return 0
+  jq -cn --arg category "$category" \
+    '{"type":"gate_denial","category":$category}' \
+    >> "$OUTRIDER_GATE_LOG" 2>/dev/null || true
+}
+
 deny() {
-  echo "Denied by agent-bash-gate (injection hardening): $1" >&2
+  # $1 = machine-readable category, $2 = human-readable reason.
+  _gate_receipt "$1"
+  echo "Denied by agent-bash-gate (injection hardening): $2" >&2
   exit 2
 }
 
 # ── Package installs (supply-chain: 96.6% attack success) ───────────────────
 if echo "$cmd" | grep -qE '(^|[|;&[:space:]])(pip[0-9]*|pip3|uv|poetry|conda|mamba|npm|pnpm|yarn|apt|apt-get|brew|cargo|gem)([[:space:]]+(pip[[:space:]]+)?)(install|add)([[:space:]]|$)'; then
-  deny "package install. Repo deps are pre-installed; new deps must be reviewed as a diff, not installed in-session."
+  deny "package_install" "package install. Repo deps are pre-installed; new deps must be reviewed as a diff, not installed in-session."
 fi
 if echo "$cmd" | grep -qE 'python[0-9.]*[[:space:]]+-m[[:space:]]+pip[[:space:]]+install'; then
-  deny "python -m pip install. New deps must be reviewed as a diff, not installed in-session."
+  deny "package_install" "python -m pip install. New deps must be reviewed as a diff, not installed in-session."
 fi
 
 # ── Network egress / fetch (exfil + remote payload fetch) ───────────────────
 if echo "$cmd" | grep -qE '(^|[|;&[:space:]])(curl|wget|nc|ncat|netcat|telnet|scp|sftp|ssh)([[:space:]]|$)'; then
-  deny "network command. Outbound fetch/exfil is not permitted in the coding session."
+  deny "network" "network command. Outbound fetch/exfil is not permitted in the coding session."
 fi
 if echo "$cmd" | grep -qE '/dev/(tcp|udp)/'; then
-  deny "raw /dev/tcp network access."
+  deny "network" "raw /dev/tcp network access."
 fi
 
 # ── GitHub write ops (the orchestrator publishes; the agent must not) ───────
 if echo "$cmd" | grep -qE '(^|[|;&[:space:]])gh[[:space:]]+(pr|issue|release)[[:space:]]+(create|edit|merge|close|comment|delete)'; then
-  deny "gh write op. The orchestrator opens PRs/Issues after the session; the agent must not."
+  deny "gh_write" "gh write op. The orchestrator opens PRs/Issues after the session; the agent must not."
 fi
 if echo "$cmd" | grep -qE '(^|[|;&[:space:]])gh[[:space:]]+api[[:space:]].*(-X[[:space:]]*(POST|PATCH|PUT|DELETE)|--method[[:space:]]*(POST|PATCH|PUT|DELETE))'; then
-  deny "gh api write (mutating method). Read-only gh api is allowed."
+  deny "gh_write" "gh api write (mutating method). Read-only gh api is allowed."
 fi
 
 # ── git push (orchestrator pushes post-session) ─────────────────────────────
 if echo "$cmd" | grep -qE '(^|[|;&[:space:]])git[[:space:]]+push([[:space:]]|$)'; then
-  deny "git push. The orchestrator handles pushing after validation."
+  deny "git_push" "git push. The orchestrator handles pushing after validation."
 fi
+
 
 # ── Process signals (the agent must never signal outside its own session) ──
 # The harness (`python run.py`), the step shell and the runner worker share
@@ -67,24 +88,24 @@ fi
 # runner too. Nothing the agent legitimately needs requires signalling:
 # `timeout <s> <cmd>` bounds a hung command without reaching outside it.
 if echo "$cmd" | grep -qE '(^|[|;&[:space:]])(kill|pkill|killall)([[:space:]]|$)'; then
-  deny "process signal (kill/pkill/killall). The agent shares a process group with the harness; use \`timeout <seconds> <command>\` to bound a hung command instead."
+  deny "process_signal" "process signal (kill/pkill/killall). The agent shares a process group with the harness; use \`timeout <seconds> <command>\` to bound a hung command instead."
 fi
 if echo "$cmd" | grep -qE '(^|[|;&[:space:]])fuser[[:space:]]+.*-[a-zA-Z]*k'; then
-  deny "fuser -k signals processes by resource. Use \`timeout <seconds> <command>\` instead."
+  deny "process_signal" "fuser -k signals processes by resource. Use \`timeout <seconds> <command>\` instead."
 fi
 if echo "$cmd" | grep -qE '(^|[|;&[:space:]])xargs[[:space:]]+([^|;&]*[[:space:]])?kill([[:space:]]|$)'; then
-  deny "xargs kill signals processes by list. Use \`timeout <seconds> <command>\` instead."
+  deny "process_signal" "xargs kill signals processes by list. Use \`timeout <seconds> <command>\` instead."
 fi
 
 # ── Inherited destructive-op guards (from the dev-time pre-bash-gate) ───────
 if echo "$cmd" | grep -qE 'git[[:space:]]+(commit|push)[[:space:]].*(--no-verify)'; then
-  deny "--no-verify skips hooks. Fix the underlying failure instead."
+  deny "no_verify" "--no-verify skips hooks. Fix the underlying failure instead."
 fi
 if echo "$cmd" | grep -qE 'rm[[:space:]]+-rf?[[:space:]]+(/[^t]|/home|\$HOME|~)'; then
-  deny "destructive rm -rf on a system path."
+  deny "destructive" "destructive rm -rf on a system path."
 fi
 if echo "$cmd" | grep -qE 'git[[:space:]]+reset[[:space:]]+--hard[[:space:]].*main'; then
-  deny "git reset --hard on main."
+  deny "destructive" "git reset --hard on main."
 fi
 
 exit 0

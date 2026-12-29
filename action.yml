@@ -290,6 +290,21 @@ inputs:
       backends; lower to cap cost.
     required: false
     default: '1500'
+  job-timeout-minutes:
+    description: |
+      The GitHub job's own `timeout-minutes`, passed in so the action can
+      preflight the coupling between it and `agent-timeout`/`claude-timeout`.
+
+      GitHub does not expose a job's `timeout-minutes` to the steps that run
+      inside it, so the action cannot read it on its own. When you set this to
+      match the job's `timeout-minutes`, the action fails fast at startup — before
+      spending anything — if a single agent phase plus push overhead cannot fit
+      under the job wall (otherwise the job is cancelled mid-run and the drafted
+      branch is never pushed — a wasted run that looks like a manual cancel).
+      Leave empty to skip the hard check; the action still logs the recommended
+      `timeout-minutes` floor for your `agent-timeout`.
+    required: false
+    default: ''
   lead-content:
     description: |
       Optional scoped implementation spec (verbatim LEAD content from a
@@ -338,6 +353,18 @@ inputs:
       want to review before committing to shipping.
     required: false
     default: 'pr'
+  client-ref:
+    description: |
+      Optional caller-supplied correlation ID, echoed verbatim to the
+      `client_ref` output, the run telemetry, and the execution receipt.
+      The workflow_dispatch API returns HTTP 204 — no run ID — so a
+      controller that dispatches and then polls `gh run list` can select
+      a STALE run on the same repo (observed three times in real dispatches;
+      campaign). Passing a unique ref and selecting the run whose outputs
+      carry it makes the request→run→branch binding explicit instead of
+      wall-clock-guessed. Empty (default) = the output echoes ''.
+    required: false
+    default: ''
   staged-synthesis:
     description: |
       Opt-in two-stage coding session: a bounded research invocation runs
@@ -626,6 +653,33 @@ outputs:
   output_tokens:
     description: 'Total output tokens across every agent call this run.'
     value: ${{ steps.recommend.outputs.output_tokens }}
+  client_ref:
+    description: 'Caller-supplied correlation ID echoed verbatim (empty when not passed).'
+    value: ${{ steps.recommend.outputs.client_ref }}
+  branch:
+    description: 'Pushed candidate branch name (set when a branch was pushed).'
+    value: ${{ steps.recommend.outputs.branch }}
+  base_sha:
+    description: 'Commit the candidate branch was cut from (immutable identity).'
+    value: ${{ steps.recommend.outputs.base_sha }}
+  head_sha:
+    description: 'Final head commit of the pushed branch (bot-re-authored when the API path succeeded).'
+    value: ${{ steps.recommend.outputs.head_sha }}
+  test_invocations_observed:
+    description: 'Test-runner commands observed in the agent transcripts (requested, not proof of execution or outcome). 0 = nothing even requested a test run; NOT a verified outcome either way.'
+    value: ${{ steps.recommend.outputs.test_invocations_observed }}
+  gate_denial_count:
+    description: 'Bash-gate denials recorded this run (structured receipts).'
+    value: ${{ steps.recommend.outputs.gate_denial_count }}
+  deleted_path_count:
+    description: 'Tracked files the diff DELETES — surfaced for review, never auto-blocked.'
+    value: ${{ steps.recommend.outputs.deleted_path_count }}
+  github_run_id:
+    description: 'The actual GitHub run id that executed this dispatch (receipt binding for correlation).'
+    value: ${{ steps.recommend.outputs.github_run_id }}
+  github_run_attempt:
+    description: 'The run attempt number (re-runs of the same run id get distinct attempts).'
+    value: ${{ steps.recommend.outputs.github_run_attempt }}
 
 runs:
   using: 'composite'
@@ -883,9 +937,18 @@ runs:
         INPUT_CLAUDE_TIMEOUT: ${{ inputs.claude-timeout }}
         # Generalized alias; run.py prefers this when both are set.
         INPUT_AGENT_TIMEOUT: ${{ inputs.agent-timeout }}
+        # The job's own timeout-minutes, so run.py can preflight the coupling
+        # (GitHub does not expose it to the step natively).
+        INPUT_JOB_TIMEOUT_MINUTES: ${{ inputs.job-timeout-minutes }}
         INPUT_PIN_ARXIV: ${{ inputs.pin-arxiv }}
         INPUT_SEARCH_METHOD: ${{ inputs.search-method }}
         INPUT_PUBLISH: ${{ inputs.publish }}
+        INPUT_CLIENT_REF: ${{ inputs.client-ref }}
+        # Execution receipt + gate-denial log: run-scoped paths OUTSIDE the
+        # target-repo clone, so the gate's receipts survive bundle scrubbing
+        # and the receipt.json can be uploaded as a workflow artifact.
+        OUTRIDER_RECEIPT_PATH: ${{ runner.temp }}/outrider-receipt.json
+        OUTRIDER_GATE_LOG: ${{ runner.temp }}/outrider-gate-events.jsonl
         INPUT_LEAD_CONTENT: ${{ inputs.lead-content }}
         INPUT_START_FROM_REF: ${{ inputs.start-from-ref }}
         INPUT_LINEAR_API_KEY: ${{ inputs.linear-api-key }}
