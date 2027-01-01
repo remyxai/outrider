@@ -241,3 +241,67 @@ def test_pytest_importability_is_reported(tmp_path, ci_env, monkeypatch, caplog)
         summary = run._preinstall_target_deps(tmp_path)
     assert summary["pytest_importable"] is False
     assert "pytest importable: NO" in caplog.text
+
+
+# ─── approved verification deps ───────────────────────────────────────────
+
+
+def test_verification_reqs_accept_inline_pins_only(tmp_path, ci_env, monkeypatch):
+    """Approved verification deps install exactly-pinned lines; floating
+    requirements are skipped with a warning, not guessed at."""
+    monkeypatch.setenv(
+        "INPUT_VERIFICATION_REQUIREMENTS",
+        "numpy==1.26.4\n# comment\ngit+https://github.com/x/r.git@0123456\nscipy\n",
+    )
+    _no_uv(monkeypatch)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\n')
+    rec = _Recorder()
+    monkeypatch.setattr(run.subprocess, "run", rec)
+    run._preinstall_target_deps(tmp_path)
+    verification = [c for c in rec.calls
+                    if len(c) == len(PIP) + 1 and c[: len(PIP)] == PIP
+                    and not c[-1].startswith(("-", "."))]
+    assert verification == [
+        [*PIP, "numpy==1.26.4"],
+        [*PIP, "git+https://github.com/x/r.git@0123456"],
+    ], "only exactly-pinned / git-pinned lines install"
+
+
+def test_verification_reqs_accept_a_committed_file(tmp_path, ci_env, monkeypatch):
+    """The dispatcher may point at a committed pin file instead of inline
+    text — same pin rules apply."""
+    pins = tmp_path / "verification-requirements.txt"
+    pins.write_text("pandas==2.3.3\nfastdtw\n")
+    monkeypatch.setenv("INPUT_VERIFICATION_REQUIREMENTS", str(pins))
+    _no_uv(monkeypatch)
+    rec = _Recorder()
+    monkeypatch.setattr(run.subprocess, "run", rec)
+    run._preinstall_target_deps(tmp_path)
+    assert [*PIP, "pandas==2.3.3"] in rec.calls
+    assert not any(c[-1] == "fastdtw" for c in rec.calls), \
+        "unpinned line in the committed file is skipped too"
+
+
+def test_verification_reqs_absent_is_a_no_op(tmp_path, ci_env, monkeypatch):
+    monkeypatch.delenv("INPUT_VERIFICATION_REQUIREMENTS", raising=False)
+    _no_uv(monkeypatch)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\n')
+    rec = _Recorder()
+    monkeypatch.setattr(run.subprocess, "run", rec)
+    summary = run._preinstall_target_deps(tmp_path)
+    # the bare editable install + the pytest-importability check, nothing else
+    assert rec.calls == [[*PIP, "-e", "."],
+                         [sys.executable, "-c", "import pytest"]]
+
+
+def test_verification_req_failure_is_non_fatal(tmp_path, ci_env, monkeypatch):
+    """A failed verification install degrades to a warning like every other
+    preinstall step — the dispatch still runs, with the base env."""
+    monkeypatch.setenv("INPUT_VERIFICATION_REQUIREMENTS", "numpy==1.26.4")
+    _no_uv(monkeypatch)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\n')
+    rec = _Recorder(fail_prefix=[*PIP, "numpy==1.26.4"])
+    monkeypatch.setattr(run.subprocess, "run", rec)
+    summary = run._preinstall_target_deps(tmp_path)
+    assert " ".join([*PIP, "numpy==1.26.4"]) in summary["failed"]
+    assert [*PIP, "numpy==1.26.4"] in rec.calls, "it was attempted"

@@ -100,9 +100,11 @@ def test_the_port_only_added_inputs():
     # client-ref: optional caller correlation ID (execution-integrity work,
     # stale-run class). Additive + empty-by-default, so older callers are
     # unaffected.
+    # verification-requirements: optional pinned pre-install list for
+    # approved verification deps. Additive + empty-by-default.
     assert added == [
         "agent", "agent-timeout", "client-ref", "job-timeout-minutes",
-        "python-version",
+        "python-version", "verification-requirements",
     ], (
         f"unexpected input changes: {added}"
     )

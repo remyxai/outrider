@@ -5650,6 +5650,40 @@ def _requires_python_floor(pyproject: dict) -> tuple[int, int] | None:
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
+def _approved_verification_reqs() -> list[str]:
+    """Pinned verification dependencies the DISPATCHER approved for
+    pre-install, one requirement per line.
+
+    Source is the ``VERIFICATION_REQUIREMENTS`` input (a path to a file the
+    dispatcher committed, or the requirements text itself). It is
+    deliberately NOT parsed from the brief: the brief is agent-facing
+    prose, the bash gate correctly denies agent-initiated installs, and
+    provisioning is the orchestrator's job. Exact pins only (``==`` or a
+    git URL with a committish) — an approved list that floats is not a
+    reproducible environment.
+    """
+    raw = os.environ.get("INPUT_VERIFICATION_REQUIREMENTS", "").strip()
+    if not raw:
+        return []
+    candidate = Path(raw)
+    text = candidate.read_text() if candidate.is_file() else raw
+    reqs: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        pinned = "==" in line or (line.startswith("git+") and "@" in line)
+        if not pinned:
+            log.warning(
+                "  ⚠ verification requirement not exactly pinned, skipped: %s"
+                " (approved provisioning is deterministic by construction)",
+                line,
+            )
+            continue
+        reqs.append(line)
+    return reqs
+
+
 def _preinstall_target_deps(workdir: Path) -> dict[str, Any]:
     """Best-effort install of the target's declared deps, from the pristine
     clone, before the agent runs — so it can run the repo's tests to verify its
@@ -5713,6 +5747,12 @@ def _preinstall_target_deps(workdir: Path) -> dict[str, Any]:
     for req in _REQUIREMENTS_FILES:
         if (workdir / req).exists():
             cmds.append([*pip, "-r", req])
+    # Approved verification deps: installed by the orchestrator, from the
+    # dispatcher-committed pin list — never from brief text the bash gate
+    # (correctly) denies the agent from acting on. Same never-fatal
+    # semantics as everything above.
+    for verification_req in _approved_verification_reqs():
+        cmds.append([*pip, verification_req])
 
     started = time.monotonic()
     export_failed = False

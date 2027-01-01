@@ -264,6 +264,19 @@ inputs:
       the repo's tests. The run logs the mismatch when it sees one.
     required: false
     default: '3.11'
+  verification-requirements:
+    description: |
+      Pinned verification dependencies the orchestrator pre-installs
+      before the agent runs — e.g. a reference implementation under test
+      and its exact transitive pins. One requirement per line; either
+      inline text or a path to a committed requirements file. Exact pins
+      only (`pkg==1.2.3` or `git+…@<committish>`): floating lines are
+      skipped with a warning, because an approved list that floats is
+      not a reproducible environment. The agent's bash gate still denies
+      agent-initiated installs — provisioning is the orchestrator's job,
+      never parsed out of the brief.
+    required: false
+    default: ''
   agent-timeout:
     description: |
       Wall-clock seconds for each coding-agent phase (selection, deep-search,
