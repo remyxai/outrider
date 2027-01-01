@@ -5650,38 +5650,157 @@ def _requires_python_floor(pyproject: dict) -> tuple[int, int] | None:
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def _approved_verification_reqs() -> list[str]:
-    """Pinned verification dependencies the DISPATCHER approved for
-    pre-install, one requirement per line.
+_VERIFICATION_PROVISIONING: dict[str, Any] | None = None
+"""Run-scoped outcome of verification-dependency provisioning, set by
+``_provision_verification_deps`` for the dispatch gate. None = nothing
+requested (existing behavior unchanged)."""
 
-    Source is the ``VERIFICATION_REQUIREMENTS`` input (a path to a file the
-    dispatcher committed, or the requirements text itself). It is
-    deliberately NOT parsed from the brief: the brief is agent-facing
-    prose, the bash gate correctly denies agent-initiated installs, and
-    provisioning is the orchestrator's job. Exact pins only (``==`` or a
-    git URL with a committish) — an approved list that floats is not a
-    reproducible environment.
+_REQ_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+# Exact pin: name (optional extras) == an exact version specifier. No
+# ranges, no wildcards, no bare names — an approved list that floats is
+# not a reproducible environment, and a substring `==` check accepts
+# plenty of both.
+_PIN_RE = re.compile(rf"^{_REQ_NAME}(\[[A-Za-z0-9.,_-]+\])?==[^\s=<>!~*,]+$")
+# Direct git reference: full 40-hex commit (immutable), plus an explicit
+# import name via pip's #egg= convention so readiness is verifiable.
+# Branch/tag refs are mutable and therefore not approved-spec material.
+_GIT_PIN_RE = re.compile(
+    r"^git\+https://\S+@[0-9a-f]{40}#egg=[A-Za-z0-9._-]+$"
+)
+
+_OPTIONAL_PREFIX = "optional:"
+
+
+def _parse_verification_reqs() -> tuple[list[str], list[str], list[str]]:
+    """Classify dispatcher-approved verification requirements into
+    ``(required, optional, invalid)``.
+
+    Source is the ``VERIFICATION_REQUIREMENTS`` input (a path to a file
+    the dispatcher committed, or the requirements text itself) — the
+    orchestration surface only, never brief/lead content. Exact pins
+    only; ``optional:``-prefixed lines are best-effort, everything else
+    fails closed.
     """
     raw = os.environ.get("INPUT_VERIFICATION_REQUIREMENTS", "").strip()
     if not raw:
-        return []
+        return [], [], []
     candidate = Path(raw)
     text = candidate.read_text() if candidate.is_file() else raw
-    reqs: list[str] = []
+    required: list[str] = []
+    optional: list[str] = []
+    invalid: list[str] = []
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        pinned = "==" in line or (line.startswith("git+") and "@" in line)
-        if not pinned:
-            log.warning(
-                "  ⚠ verification requirement not exactly pinned, skipped: %s"
-                " (approved provisioning is deterministic by construction)",
-                line,
-            )
+        is_optional = line.startswith(_OPTIONAL_PREFIX)
+        spec = line[len(_OPTIONAL_PREFIX):].strip() if is_optional else line
+        if _PIN_RE.match(spec) or _GIT_PIN_RE.match(spec):
+            (optional if is_optional else required).append(spec)
+        else:
+            invalid.append(spec)
+    return required, optional, invalid
+
+
+def _req_import_name(spec: str) -> str | None:
+    """Import name a requirement's readiness is checked under."""
+    if _GIT_PIN_RE.match(spec):
+        return spec.split("#egg=", 1)[1]
+    if _PIN_RE.match(spec):
+        name = spec.split("==", 1)[0].split("[", 1)[0]
+        return name.replace("-", "_")
+    return None
+
+
+def _verification_provisioning_failed() -> bool:
+    """True when approved verification deps could NOT be provisioned —
+    the dispatch must stop before the implementation agent runs, because
+    its verification obligations cannot be satisfied."""
+    vp = _VERIFICATION_PROVISIONING
+    return bool(vp and not vp.get("ok"))
+
+
+def _provision_verification_deps(workdir: Path) -> dict[str, Any]:
+    """Fail-closed provisioning of dispatcher-approved verification deps.
+
+    The purpose is to avoid spending an implementation run whose
+    verification obligations cannot be satisfied: an invalid required
+    pin, a failed install, or a failed import-readiness check stops the
+    dispatch BEFORE the agent is invoked. Only lines explicitly marked
+    ``optional:`` degrade to best-effort warnings.
+
+    Gated like the target pre-install (CI / explicit opt-in), except
+    that an explicitly set input is always honored.
+    """
+    global _VERIFICATION_PROVISIONING
+    summary: dict[str, Any] = {
+        "required": [], "optional": [], "invalid": [], "installed": [],
+        "install_failures": [], "readiness_failures": [],
+        "ok": True, "reason": "",
+    }
+    if not (os.environ.get("INPUT_VERIFICATION_REQUIREMENTS", "").strip()
+            or os.environ.get("INPUT_PREINSTALL")
+            or os.environ.get("GITHUB_ACTIONS")):
+        _VERIFICATION_PROVISIONING = summary
+        return summary
+    required, optional, invalid = _parse_verification_reqs()
+    summary["required"], summary["optional"] = required, optional
+    summary["invalid"] = invalid
+    pip = [sys.executable, "-m", "pip", "install"]
+    problems: list[str] = []
+    # Invalid REQUIRED pins: refuse — never guess at what was approved.
+    hard_invalid = [i for i in invalid
+                    if not i.startswith(_OPTIONAL_PREFIX)]
+    for spec in invalid:
+        log.warning(
+            "  ⚠ verification requirement is not an immutable pin, "
+            "rejected: %s (exact 'name==x.y.z' or "
+            "'git+https://…@<full-commit>#egg=<import-name>')", spec)
+    if hard_invalid:
+        problems.append(f"{len(hard_invalid)} invalid required pin(s)")
+    for spec in required:
+        try:
+            subprocess.run([*pip, spec], cwd=workdir, check=True,
+                           capture_output=True, text=True,
+                           timeout=_PREINSTALL_CMD_TIMEOUT_S)
+            summary["installed"].append(spec)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+                OSError) as exc:
+            summary["install_failures"].append(spec)
+            problems.append(f"install failed: {spec.split('==')[0].split('/')[-1]}"
+                            f" ({type(exc).__name__})")
+    for spec in summary["installed"]:
+        module = _req_import_name(spec)
+        if module is None:
+            problems.append(f"no import name derivable: {spec}")
             continue
-        reqs.append(line)
-    return reqs
+        check = subprocess.run([sys.executable, "-c", f"import {module}"],
+                               cwd=workdir, capture_output=True, text=True)
+        if check.returncode != 0:
+            summary["readiness_failures"].append(module)
+            problems.append(f"readiness failed: import {module}")
+    # Optional deps: genuinely best-effort — warn and continue.
+    for spec in optional:
+        try:
+            subprocess.run([*pip, spec], cwd=workdir, check=True,
+                           capture_output=True, text=True,
+                           timeout=_PREINSTALL_CMD_TIMEOUT_S)
+            summary["installed"].append(spec)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+                OSError):
+            log.warning("  ⚠ optional verification dependency failed "
+                        "(non-fatal): %s", spec)
+    if problems:
+        summary["ok"] = False
+        summary["reason"] = "; ".join(problems)
+        log.error("  ✗ verification dependencies NOT provisioned — the "
+                  "dispatch stops before implementation: %s",
+                  summary["reason"])
+    else:
+        log.info("  ✓ verification dependencies provisioned: %d required, "
+                 "%d optional", len(required), len(optional))
+    _VERIFICATION_PROVISIONING = summary
+    return summary
 
 
 def _preinstall_target_deps(workdir: Path) -> dict[str, Any]:
@@ -5747,12 +5866,6 @@ def _preinstall_target_deps(workdir: Path) -> dict[str, Any]:
     for req in _REQUIREMENTS_FILES:
         if (workdir / req).exists():
             cmds.append([*pip, "-r", req])
-    # Approved verification deps: installed by the orchestrator, from the
-    # dispatcher-committed pin list — never from brief text the bash gate
-    # (correctly) denies the agent from acting on. Same never-fatal
-    # semantics as everything above.
-    for verification_req in _approved_verification_reqs():
-        cmds.append([*pip, verification_req])
 
     started = time.monotonic()
     export_failed = False
@@ -5899,6 +6012,11 @@ def prepare_workdir(target: Target) -> Path:
     # Install the target's deps (from the pristine clone) so the agent can run
     # its tests. Gated to CI / opt-in; see _preinstall_target_deps.
     _preinstall_target_deps(workdir)
+    # Approved verification deps are provisioned SEPARATELY and FAIL CLOSED
+    # (invalid pin / failed install / failed readiness stops the dispatch
+    # before the implementation agent runs) — unlike target deps, their
+    # absence invalidates the run's verification obligations.
+    _provision_verification_deps(workdir)
     return workdir
 
 
@@ -11999,6 +12117,15 @@ def run_brief_mode(target: Target) -> dict:
 
     workdir = prepare_workdir(target)
     try:
+        if _verification_provisioning_failed():
+            # Approved verification deps could not be provisioned: the
+            # run's verification obligations are unsatisfiable, so no
+            # implementation agent is invoked.
+            result["status"] = "verification_provisioning_failed"
+            result["verification_provisioning"] = _VERIFICATION_PROVISIONING
+            log.error("  ✗ stopping before implementation: verification "
+                      "dependencies not provisioned")
+            return result
         package = detect_package_name(workdir)
         default_branch = detect_default_branch(workdir)
         env_body = _load_environments_md(workdir)
@@ -12512,6 +12639,15 @@ def process_target(target: Target) -> dict:
     #    WHICH paper — the PR-vs-Issue decision stays with the gates below.
     workdir = prepare_workdir(target)
     try:
+        if _verification_provisioning_failed():
+            # Approved verification deps could not be provisioned: the
+            # run's verification obligations are unsatisfiable, so no
+            # implementation agent is invoked.
+            result["status"] = "verification_provisioning_failed"
+            result["verification_provisioning"] = _VERIFICATION_PROVISIONING
+            log.error("  ✗ stopping before implementation: verification "
+                      "dependencies not provisioned")
+            return result
         package = detect_package_name(workdir)
         default_branch = detect_default_branch(workdir)
         # Load ENVIRONMENTS.md once, early, so the selection pass sees
