@@ -8381,11 +8381,14 @@ def _partial_telemetry_suffix(message: str, exc: Exception) -> str:
             payload = json.loads(line)
         except json.JSONDecodeError:
             continue  # truncated tail line — count nothing, keep scanning
-        if isinstance(payload, dict) and payload.get("type"):
+        etype = payload.get("type") if isinstance(payload, dict) else None
+        if etype is not None:
             events += 1
-            last_type = (payload["type"]
-                         if payload["type"] in _KNOWN_EVENT_TYPES
-                         else "other")
+            # Non-string type values (list/dict are unhashable) must not
+            # raise here: timeout handling may not fail on malformed
+            # partial output.
+            last_type = (etype if isinstance(etype, str)
+                         and etype in _KNOWN_EVENT_TYPES else "other")
     parts = [
         f"stdout_chars={len(stdout)}",
         f"stderr_chars={len(stderr)}",

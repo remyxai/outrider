@@ -100,3 +100,16 @@ def test_unknown_event_type_reports_other_not_payload(tmp_path, monkeypatch):
     _, text, _ = run._run_agent(["claude"], "prompt", tmp_path, 60)
     assert "last_event_type=other" in text
     assert "leaked" not in text and "<script>" not in text
+
+
+def test_non_string_event_type_does_not_raise(tmp_path, monkeypatch):
+    """Malformed partial output (type as list/dict) must not break
+    timeout handling — unhashable values are reported as 'other'."""
+    hostile = '{"type": ["not", "hashable"]}'
+    monkeypatch.setattr(run.subprocess, "run", _raise_timeout(hostile))
+    _, text, _ = run._run_agent(["claude"], "prompt", tmp_path, 60)
+    assert "last_event_type=other" in text
+    hostile2 = '{"type": {"nested": "object"}}'
+    monkeypatch.setattr(run.subprocess, "run", _raise_timeout(hostile2))
+    _, text, _ = run._run_agent(["claude"], "prompt", tmp_path, 60)
+    assert "last_event_type=other" in text
