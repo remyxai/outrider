@@ -264,6 +264,43 @@ inputs:
       the repo's tests. The run logs the mismatch when it sees one.
     required: false
     default: '3.11'
+  verification-requirements:
+    description: |
+      Pinned verification dependencies the orchestrator pre-installs
+      before the agent runs — e.g. a reference implementation under test
+      and its exact transitive pins. One requirement per line; either
+      inline text or a path to a committed requirements file.
+
+      Immutable specs only, failing CLOSED: `pkg==1.2.3` (exact
+      version) or
+      `git+https://…@<full-40-hex-commit>#egg=<distribution-name>`
+      optionally followed by ` # import: <module>` when the distribution
+      name differs from its import name (e.g. scikit-learn/sklearn).
+      NOTE: `#egg=` must name the DISTRIBUTION exactly as its metadata
+      declares it (pip rejects mismatches), which is not necessarily the
+      importable module — use the `# import:` override for that.
+      Branch/tag refs, ranges (`>=`, `~=`), wildcards and bare names are
+      rejected: an approved list that floats is not a reproducible
+      environment, and a dispatch whose verification obligations cannot
+      be satisfied must not spend an implementation run — an invalid
+      required pin, a failed install, a failed version check or a
+      failed import check stops the dispatch before the agent is
+      invoked. Prefix a line with `optional:` for genuinely best-effort
+      dependencies (failures warn and continue).
+
+      Reproducibility limits, stated plainly: the final environment is
+      verified by installed VERSION (registry pins) and import
+      readiness, after all installs; git-pinned distributions have no
+      registry version to compare, so their integrity rests on the
+      commit sha at install time and is NOT independently re-verified
+      afterward. This is dependency verification, not a claim of
+      complete environment provenance.
+
+      The agent's bash gate still denies agent-initiated installs —
+      provisioning is the orchestrator's job, read from this input only,
+      never from agent-facing brief content.
+    required: false
+    default: ''
   agent-timeout:
     description: |
       Wall-clock seconds for each coding-agent phase (selection, deep-search,
@@ -944,6 +981,12 @@ runs:
         INPUT_SEARCH_METHOD: ${{ inputs.search-method }}
         INPUT_PUBLISH: ${{ inputs.publish }}
         INPUT_CLIENT_REF: ${{ inputs.client-ref }}
+        # Approved verification dependencies (exact pins; inline text or a
+        # committed file path). Composite-action inputs are NOT auto-exposed
+        # as INPUT_* to a `run:` step — without this mapping the declared
+        # input reaches nothing (the same handoff class as the timeout
+        # coupling). Never sourced from agent-facing brief content.
+        INPUT_VERIFICATION_REQUIREMENTS: ${{ inputs.verification-requirements }}
         # Execution receipt + gate-denial log: run-scoped paths OUTSIDE the
         # target-repo clone, so the gate's receipts survive bundle scrubbing
         # and the receipt.json can be uploaded as a workflow artifact.
