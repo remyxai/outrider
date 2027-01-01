@@ -6,7 +6,7 @@ action cannot read it directly. When the workflow passes it via
 before spending anything — if a single agent phase plus push overhead cannot fit
 under the job wall. Otherwise the agent runs to its ceiling, GitHub cancels the
 job at `timeout-minutes`, and the drafted branch is never pushed (surfacing as
-`cancelled`, not a timeout). This is the footgun tracked in REMYX-325.
+`cancelled`, not a timeout). This footgun is tracked internally.
 """
 
 import sys
