@@ -8325,6 +8325,30 @@ def _relativize_events(events: list, cwd: Path) -> list:
     return out
 
 
+# Recognized stream-event categories ONLY. The last-event diagnostic is
+# supposed to be content-free; an arbitrary payload-controlled "type"
+# string could carry content, so unknown categories are reported as
+# "other" rather than copied.
+_KNOWN_EVENT_TYPES = frozenset({
+    "system", "assistant", "user", "tool_use", "tool_result", "result",
+})
+
+
+def _decode_partial(output) -> str:
+    """Decode partial captured output to text, whatever it arrives as.
+
+    TimeoutExpired.stdout/.stderr can be bytes even under text=True (the
+    re-raised exception is built from the raw communicate() buffers on
+    some paths); str() on bytes would produce a b'…' literal that breaks
+    both counting and JSON-line parsing.
+    """
+    if output is None:
+        return ""
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return str(output)
+
+
 def _partial_telemetry_suffix(message: str, exc: Exception) -> str:
     """Append content-free partial-output counters to a timeout message.
 
@@ -8335,16 +8359,21 @@ def _partial_telemetry_suffix(message: str, exc: Exception) -> str:
     was killed". ``subprocess.run`` attaches the partial captured output
     to the TimeoutExpired it re-raises; we keep only its SHAPE —
     character counts, and for line-delimited JSON output the number of
-    parseable events and the last event type. No content is retained: no
-    transcript text, no stderr text, just how much there was. The suffix
-    rides the failure message, which is the artifact the dispatcher
-    already records, so there is no new telemetry channel to secure.
+    parseable events and the last event's CATEGORY (allowlisted; unknown
+    categories report as "other"). No content is retained: no transcript
+    text, no stderr text, just how much there was. The suffix rides the
+    failure message, which is the artifact the dispatcher already
+    records, so there is no new telemetry channel to secure.
+
+    This is POST-TIMEOUT diagnostics. It does not switch the
+    implementation session to streaming output and provides no live
+    progress; the blind window during execution remains.
     """
-    stdout = getattr(exc, "stdout", None) or ""
-    stderr = getattr(exc, "stderr", None) or ""
+    stdout = _decode_partial(getattr(exc, "stdout", None))
+    stderr = _decode_partial(getattr(exc, "stderr", None))
     events = 0
     last_type = None
-    for line in str(stdout).splitlines():
+    for line in stdout.splitlines():
         line = line.strip()
         if not line.startswith("{"):
             continue
@@ -8354,10 +8383,12 @@ def _partial_telemetry_suffix(message: str, exc: Exception) -> str:
             continue  # truncated tail line — count nothing, keep scanning
         if isinstance(payload, dict) and payload.get("type"):
             events += 1
-            last_type = payload["type"]
+            last_type = (payload["type"]
+                         if payload["type"] in _KNOWN_EVENT_TYPES
+                         else "other")
     parts = [
-        f"stdout_chars={len(str(stdout))}",
-        f"stderr_chars={len(str(stderr))}",
+        f"stdout_chars={len(stdout)}",
+        f"stderr_chars={len(stderr)}",
     ]
     if events:
         parts.append(f"stream_events={events}")

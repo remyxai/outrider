@@ -78,3 +78,25 @@ def test_none_output_is_tolerated(tmp_path, monkeypatch):
     monkeypatch.setattr(run.subprocess, "run", fake_run)
     _, text, _ = run._run_agent(["claude"], "prompt", tmp_path, 60)
     assert "stdout_chars=0" in text
+
+
+def test_bytes_partial_output_is_decoded_not_strrepr(tmp_path, monkeypatch):
+    """TimeoutExpired attrs can arrive as bytes; str() would yield a
+    b'…' literal that breaks counting and JSON parsing."""
+    monkeypatch.setattr(
+        run.subprocess, "run",
+        _raise_timeout('{"type": "assistant"}\n'.encode(), b"\xff\xfe"))
+    _, text, _ = run._run_agent(["claude"], "prompt", tmp_path, 60)
+    assert "stdout_chars=22" in text
+    assert "stream_events=1" in text and "last_event_type=assistant" in text
+    assert "b'" not in text
+
+
+def test_unknown_event_type_reports_other_not_payload(tmp_path, monkeypatch):
+    """The category diagnostic is allowlisted — a payload-controlled type
+    string is never copied into the supposedly content-free suffix."""
+    hostile = '{"type": "leaked-<script>content"}'
+    monkeypatch.setattr(run.subprocess, "run", _raise_timeout(hostile))
+    _, text, _ = run._run_agent(["claude"], "prompt", tmp_path, 60)
+    assert "last_event_type=other" in text
+    assert "leaked" not in text and "<script>" not in text
