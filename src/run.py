@@ -8325,6 +8325,81 @@ def _relativize_events(events: list, cwd: Path) -> list:
     return out
 
 
+# Recognized stream-event categories ONLY. The last-event diagnostic is
+# supposed to be content-free; an arbitrary payload-controlled "type"
+# string could carry content, so unknown categories are reported as
+# "other" rather than copied.
+_KNOWN_EVENT_TYPES = frozenset({
+    "system", "assistant", "user", "tool_use", "tool_result", "result",
+})
+
+
+def _decode_partial(output) -> str:
+    """Decode partial captured output to text, whatever it arrives as.
+
+    TimeoutExpired.stdout/.stderr can be bytes even under text=True (the
+    re-raised exception is built from the raw communicate() buffers on
+    some paths); str() on bytes would produce a b'…' literal that breaks
+    both counting and JSON-line parsing.
+    """
+    if output is None:
+        return ""
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return str(output)
+
+
+def _partial_telemetry_suffix(message: str, exc: Exception) -> str:
+    """Append content-free partial-output counters to a timeout message.
+
+    A timed-out one-shot agent call used to report nothing but the wall
+    clock: usage lives in the final output envelope, which a killed
+    process never writes, so every counter read as zero by construction
+    and "produced nothing" was indistinguishable from "produced a lot and
+    was killed". ``subprocess.run`` attaches the partial captured output
+    to the TimeoutExpired it re-raises; we keep only its SHAPE —
+    character counts, and for line-delimited JSON output the number of
+    parseable events and the last event's CATEGORY (allowlisted; unknown
+    categories report as "other"). No content is retained: no transcript
+    text, no stderr text, just how much there was. The suffix rides the
+    failure message, which is the artifact the dispatcher already
+    records, so there is no new telemetry channel to secure.
+
+    This is POST-TIMEOUT diagnostics. It does not switch the
+    implementation session to streaming output and provides no live
+    progress; the blind window during execution remains.
+    """
+    stdout = _decode_partial(getattr(exc, "stdout", None))
+    stderr = _decode_partial(getattr(exc, "stderr", None))
+    events = 0
+    last_type = None
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # truncated tail line — count nothing, keep scanning
+        etype = payload.get("type") if isinstance(payload, dict) else None
+        if etype is not None:
+            events += 1
+            # Non-string type values (list/dict are unhashable) must not
+            # raise here: timeout handling may not fail on malformed
+            # partial output.
+            last_type = (etype if isinstance(etype, str)
+                         and etype in _KNOWN_EVENT_TYPES else "other")
+    parts = [
+        f"stdout_chars={len(stdout)}",
+        f"stderr_chars={len(stderr)}",
+    ]
+    if events:
+        parts.append(f"stream_events={events}")
+        if last_type:
+            parts.append(f"last_event_type={last_type}")
+    return f"{message} (partial-output: {', '.join(parts)})"
+
+
 def _run_agent(
     cmd_prefix: list[str], prompt: str, cwd: Path, timeout_s: int,
     *, stream: bool = False,
@@ -8368,8 +8443,10 @@ def _run_agent(
             start_new_session=True,
             **delivery,
         )
-    except subprocess.TimeoutExpired:
-        return False, _BACKEND.timeout_message(timeout_s), []
+    except subprocess.TimeoutExpired as exc:
+        return False, _partial_telemetry_suffix(
+            _BACKEND.timeout_message(timeout_s), exc
+        ), []
     except FileNotFoundError:
         return False, _BACKEND.not_found_message(), []
     except OSError as exc:
