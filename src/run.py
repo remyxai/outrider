@@ -8325,6 +8325,47 @@ def _relativize_events(events: list, cwd: Path) -> list:
     return out
 
 
+def _partial_telemetry_suffix(message: str, exc: Exception) -> str:
+    """Append content-free partial-output counters to a timeout message.
+
+    A timed-out one-shot agent call used to report nothing but the wall
+    clock: usage lives in the final output envelope, which a killed
+    process never writes, so every counter read as zero by construction
+    and "produced nothing" was indistinguishable from "produced a lot and
+    was killed". ``subprocess.run`` attaches the partial captured output
+    to the TimeoutExpired it re-raises; we keep only its SHAPE —
+    character counts, and for line-delimited JSON output the number of
+    parseable events and the last event type. No content is retained: no
+    transcript text, no stderr text, just how much there was. The suffix
+    rides the failure message, which is the artifact the dispatcher
+    already records, so there is no new telemetry channel to secure.
+    """
+    stdout = getattr(exc, "stdout", None) or ""
+    stderr = getattr(exc, "stderr", None) or ""
+    events = 0
+    last_type = None
+    for line in str(stdout).splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # truncated tail line — count nothing, keep scanning
+        if isinstance(payload, dict) and payload.get("type"):
+            events += 1
+            last_type = payload["type"]
+    parts = [
+        f"stdout_chars={len(str(stdout))}",
+        f"stderr_chars={len(str(stderr))}",
+    ]
+    if events:
+        parts.append(f"stream_events={events}")
+        if last_type:
+            parts.append(f"last_event_type={last_type}")
+    return f"{message} (partial-output: {', '.join(parts)})"
+
+
 def _run_agent(
     cmd_prefix: list[str], prompt: str, cwd: Path, timeout_s: int,
     *, stream: bool = False,
@@ -8368,8 +8409,10 @@ def _run_agent(
             start_new_session=True,
             **delivery,
         )
-    except subprocess.TimeoutExpired:
-        return False, _BACKEND.timeout_message(timeout_s), []
+    except subprocess.TimeoutExpired as exc:
+        return False, _partial_telemetry_suffix(
+            _BACKEND.timeout_message(timeout_s), exc
+        ), []
     except FileNotFoundError:
         return False, _BACKEND.not_found_message(), []
     except OSError as exc:
