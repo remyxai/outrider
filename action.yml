@@ -271,17 +271,30 @@ inputs:
       and its exact transitive pins. One requirement per line; either
       inline text or a path to a committed requirements file.
 
-      Immutable specs only, failing CLOSED: `pkg==1.2.3` (exact version)
-      or `git+https://…@<full-40-hex-commit>#egg=<import-name>` (the
-      #egg= name is what the post-install import readiness check uses).
+      Immutable specs only, failing CLOSED: `pkg==1.2.3` (exact
+      version) or
+      `git+https://…@<full-40-hex-commit>#egg=<distribution-name>`
+      optionally followed by ` # import: <module>` when the distribution
+      name differs from its import name (e.g. scikit-learn/sklearn).
+      NOTE: `#egg=` must name the DISTRIBUTION exactly as its metadata
+      declares it (pip rejects mismatches), which is not necessarily the
+      importable module — use the `# import:` override for that.
       Branch/tag refs, ranges (`>=`, `~=`), wildcards and bare names are
       rejected: an approved list that floats is not a reproducible
       environment, and a dispatch whose verification obligations cannot
       be satisfied must not spend an implementation run — an invalid
-      required pin, a failed install or a failed import check stops the
-      dispatch before the agent is invoked. Prefix a line with
-      `optional:` for genuinely best-effort dependencies (failures warn
-      and continue).
+      required pin, a failed install, a failed version check or a
+      failed import check stops the dispatch before the agent is
+      invoked. Prefix a line with `optional:` for genuinely best-effort
+      dependencies (failures warn and continue).
+
+      Reproducibility limits, stated plainly: the final environment is
+      verified by installed VERSION (registry pins) and import
+      readiness, after all installs; git-pinned distributions have no
+      registry version to compare, so their integrity rests on the
+      commit sha at install time and is NOT independently re-verified
+      afterward. This is dependency verification, not a claim of
+      complete environment provenance.
 
       The agent's bash gate still denies agent-initiated installs —
       provisioning is the orchestrator's job, read from this input only,

@@ -5851,17 +5851,25 @@ def _provision_verification_deps(workdir: Path,
         want = _pinned_version(spec)
         dist = _dist_name(spec)
         if want is not None:
-            probe = subprocess.run(
-                [py, "-c",
-                 f"import importlib.metadata as m; print(m.version({dist!r}))"],
-                cwd=workdir, capture_output=True, text=True,
-                timeout=_VERIFICATION_PROBE_TIMEOUT_S)
-            got = (probe.stdout or "").strip()
-            summary["verified_versions"][dist] = got
-            if probe.returncode != 0 or got != want:
-                summary["version_mismatches"].append(f"{dist}: {got or '?'} != {want}")
-                problems.append(f"version mismatch: {dist}"
-                                f" ({got or 'absent'} != {want})")
+            try:
+                probe = subprocess.run(
+                    [py, "-c",
+                     f"import importlib.metadata as m; print(m.version({dist!r}))"],
+                    cwd=workdir, capture_output=True, text=True,
+                    timeout=_VERIFICATION_PROBE_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                # Same structured failure as a readiness timeout: a hung
+                # version probe is a failed verification, never a crash.
+                summary["version_mismatches"].append(f"{dist}: probe timed out")
+                problems.append(f"version probe timed out: {dist}")
+            else:
+                got = (probe.stdout or "").strip()
+                summary["verified_versions"][dist] = got
+                if probe.returncode != 0 or got != want:
+                    summary["version_mismatches"].append(
+                        f"{dist}: {got or '?'} != {want}")
+                    problems.append(f"version mismatch: {dist}"
+                                    f" ({got or 'absent'} != {want})")
         module = _req_import_name(spec, module_override)
         if module is None:
             problems.append(f"no import name derivable: {spec}")

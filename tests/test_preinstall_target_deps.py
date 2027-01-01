@@ -437,3 +437,21 @@ def test_committed_file_pins_and_noop(tmp_path, ci_env, monkeypatch):
     _reqs_env(monkeypatch, None)
     summary = run._provision_verification_deps(tmp_path)
     assert summary["ok"] is True and summary["required"] == []
+
+
+def test_version_probe_timeout_is_structured(tmp_path, monkeypatch):
+    """A hung VERSION probe must produce the same structured provisioning
+    failure as a readiness timeout — never an unhandled exception."""
+    _reqs_env(monkeypatch, "numpy==1.26.4")
+
+    def fake_run(cmd, **kw):
+        code = cmd[-1]
+        if "importlib.metadata" in code:
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 60))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(run.subprocess, "run", fake_run)
+    summary = run._provision_verification_deps(tmp_path)
+    assert summary["ok"] is False
+    assert "version probe timed out: numpy" in summary["reason"]
+    assert summary["version_mismatches"] == ["numpy: probe timed out"]
+    assert run._verification_provisioning_failed() is True
